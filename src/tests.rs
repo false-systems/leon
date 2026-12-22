@@ -155,6 +155,16 @@ fn fixture_git(dir: &std::path::Path) -> std::process::Command {
 }
 
 #[test]
+fn retry_missing_titles_even_when_the_events_stay_the_same() {
+    let data = store::Snapshot {
+        events: chain(),
+        ..Default::default()
+    };
+    assert!(data.can_reuse_titles(&data.events, std::time::Duration::from_secs(2)));
+    assert!(!data.can_reuse_titles(&data.events, std::time::Duration::from_secs(30)));
+}
+
+#[test]
 fn commit_titles_come_from_the_named_checkout_and_never_enter_sqlite() {
     let dir = std::env::temp_dir().join(format!(
         "leon-git-{}-{}",

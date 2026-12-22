@@ -20,6 +20,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn can_reuse_titles(&self, events: &[Event], age: std::time::Duration) -> bool {
+        self.events == events
+            && (age < std::time::Duration::from_secs(30)
+                || events
+                    .iter()
+                    .all(|e| e.commit.is_empty() || self.subjects.get(e).is_some()))
+    }
+
     fn gap(&mut self, repo: &str, msg: &str) {
         self.incomplete.insert(repo.to_string());
         self.gaps.push(format!("{repo}: {msg}"));

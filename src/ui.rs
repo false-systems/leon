@@ -3,7 +3,7 @@ use crate::context::{Library, Report, Subjects};
 use crate::event::{Event, Link, link};
 use crate::store::{self, Snapshot, Sources};
 use gpui::{prelude::*, *};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // False Systems: paper around the work, ink behind the diagram.
 const INK: u32 = 0x171715;
@@ -946,7 +946,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     view.select(initial);
                     cx.spawn(async move |weak, cx| {
                         let mut sources = sources;
-                        let mut previous: Option<Snapshot> = None;
+                        let mut previous: Option<(Snapshot, Instant)> = None;
                         loop {
                             let result = cx
                                 .background_executor()
@@ -955,11 +955,20 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                                     if let Err(e) = store::sync(&mut db, &mut fresh) {
                                         fresh.gaps.push(format!("Index unavailable: {e}"));
                                     }
-                                    fresh.subjects = match previous {
-                                        Some(last) if last.events == fresh.events => last.subjects,
-                                        _ => Subjects::read(&sources.checkouts(), &fresh.events),
+                                    let (subjects, read_at) = match previous {
+                                        Some((last, at))
+                                            if last
+                                                .can_reuse_titles(&fresh.events, at.elapsed()) =>
+                                        {
+                                            (last.subjects, at)
+                                        }
+                                        _ => (
+                                            Subjects::read(&sources.checkouts(), &fresh.events),
+                                            Instant::now(),
+                                        ),
                                     };
-                                    (sources, db, fresh)
+                                    fresh.subjects = subjects;
+                                    (sources, db, fresh, read_at)
                                 })
                                 .await;
                             (sources, db) = (result.0, result.1);
@@ -974,7 +983,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                             {
                                 break;
                             }
-                            previous = Some(result.2);
+                            previous = Some((result.2, result.3));
                             Timer::after(Duration::from_secs(2)).await;
                         }
                     })
