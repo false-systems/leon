@@ -21,6 +21,7 @@ pub struct Repo {
     pub proof: String,
     pub review: String,
     pub approval: String,
+    pub ahead: Option<u64>,
     pub changes: Vec<Change>,
 }
 
@@ -29,6 +30,7 @@ pub struct Change {
     pub id: String,
     pub subject: String,
     pub merged_tip: Option<String>,
+    pub merge_ref: Option<String>,
 }
 
 impl Change {
@@ -39,28 +41,34 @@ impl Change {
         let merged_tip = parts.next()?.split_whitespace().nth(1).map(str::to_owned);
         let subject = parts.next()?;
         // GitHub's default subject is a remote ref. Show its PR and topic instead.
-        let title = subject
-            .strip_prefix("Merge pull request #")
-            .and_then(|s| s.split_once(" from "))
-            .and_then(|(number, branch)| {
-                let (_, topic) = branch.split_once('/')?;
-                Some(format!(
-                    "#{} · {}",
-                    number.parse::<u64>().ok()?,
-                    topic.replace(['-', '_', '/'], " ")
-                ))
-            })
-            .unwrap_or_else(|| subject.to_owned());
-        Some(Self {
+        let mut change = Self {
             stamp: time.format("%d %b  %H:%M").to_string(),
             id,
             merged_tip,
-            subject: if title.is_empty() {
+            merge_ref: None,
+            subject: if subject.is_empty() {
                 "Untitled commit".into()
             } else {
-                title.chars().take(200).collect()
+                subject.chars().take(200).collect()
             },
-        })
+        };
+        if change.merged_tip.is_some()
+            && let Some((number, source)) = subject
+                .strip_prefix("Merge pull request #")
+                .and_then(|s| s.split_once(" from "))
+            && let Ok(number) = number.parse::<u64>()
+            && !source.chars().any(char::is_whitespace)
+            && let Some((owner, topic)) = source.split_once('/')
+            && !owner.is_empty()
+            && !topic.is_empty()
+        {
+            change.merge_ref = Some(source.to_owned());
+            change.subject = format!("#{number} · {}", topic.replace(['-', '_', '/'], " "))
+                .chars()
+                .take(200)
+                .collect();
+        }
+        Some(change)
     }
 }
 
@@ -245,6 +253,7 @@ impl Brief {
             }
             let distance = row["ahead"].as_u64().zip(row["behind"].as_u64());
             if current {
+                repo.ahead = distance.map(|(ahead, _)| ahead);
                 if matches!(distance, Some((1.., 0))) {
                     repo.review = match (review, row["land"]["needs"]["review"].as_bool()) {
                         ("none" | "stale" | "no-evidence", Some(true)) => "needed",
@@ -344,6 +353,15 @@ impl Brief {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_real_merge_retains_the_exact_source_ref() {
+        let subject = "Merge pull request #15 from org/fix/app-a";
+        let single = Change::parse(&format!("1\0commit\0a\0{subject}")).unwrap();
+        let merge = Change::parse(&format!("1\0commit\0a b\0{subject}")).unwrap();
+        assert!(single.merge_ref.is_none());
+        assert_eq!(merge.merge_ref.as_deref(), Some("org/fix/app-a"));
+    }
 
     fn checkout(id: &str) -> Repo {
         Repo {

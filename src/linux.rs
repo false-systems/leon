@@ -59,6 +59,7 @@ fn parse(v: &Value) -> Option<Laptop> {
                 id: c["id"].as_str()?.into(),
                 subject: c["subject"].as_str()?.into(),
                 merged_tip: None,
+                merge_ref: None,
             });
         }
         repo.status_known &= !repo.branch.is_empty() && !repo.changes.is_empty();

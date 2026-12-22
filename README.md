@@ -21,11 +21,18 @@ An installed Leon.app opens the same view from Finder.
 
 ## Read the work
 
-**Express** opens on pending decisions and checked-out blockers. Select a row
-to bring it forward. **Inspect** shows the full reported text and where to
-act, never an approval button. An approval and its matching branch hold
-appear once. The signal marks the wait, not elapsed time or percent complete.
-An empty queue is distinguished from incomplete reporting.
+**Express** opens on a graph. Read left to right: recent change → repository
+and pull request → outcome. Select a row to see the records behind it.
+Each checkout contributes its tip. A Git merge naming the same owner and branch
+can also bring in the newest matching merge from another checkout's last three
+commits. This is a shared name, not proof of shared intent or causation.
+
+**Done** means the change is in the locally fetched base, not that a larger
+goal is complete. **Stuck** shows a reported blocker. Pending checks are
+open, approvals need you, and missing evidence is unknown. Today's blockers
+apply to the tip, not earlier merges. Unlinked Ohjaa proposals stay separate.
+Saved Linux reports lack the original merge refs and base confirmation, so
+their passing checks alone cannot produce a Done label.
 
 **Checkouts** opens the detailed track view. The snapshot uses the last three first-parent Git subjects per
 checkout, local `sykli status --json` against the last fetched base, and the

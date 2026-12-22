@@ -76,8 +76,7 @@ enum Focus {
 
 #[derive(Default)]
 pub(super) struct State {
-    route: usize,
-    expanded: bool,
+    open_row: Option<usize>,
     checkouts: bool,
     data: Option<Brief>,
     loading: bool,
@@ -115,8 +114,7 @@ impl State {
     }
 
     fn reset(&mut self) {
-        self.route = 0;
-        self.expanded = false;
+        self.open_row = None;
         self.error = None;
         self.express();
     }
