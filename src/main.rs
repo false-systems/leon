@@ -4,6 +4,7 @@ mod event;
 mod fonts;
 mod linux;
 mod local;
+mod raw;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -84,6 +85,13 @@ fn report(data: &Snapshot) -> i32 {
             "{name}: {} retained · {causal} causal · {shared} shared",
             events.len()
         );
+    }
+    let mut threads = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for e in data.events.iter().filter(|e| !e.work.is_empty()) {
+        threads.entry(&e.work).or_default().insert(&e.repo);
+    }
+    for (id, repos) in threads {
+        println!("{id}: observed in {} stores", repos.len());
     }
     if warnings.is_empty() {
         0

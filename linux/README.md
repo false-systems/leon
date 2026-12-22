@@ -11,7 +11,11 @@ cargo build --locked --release --manifest-path linux/Cargo.toml --target-dir tar
 Use one checkout per Git clone. Give a new output name each time; the
 command never overwrites a report. It creates a private JSON file with
 the machine name, UTC timestamp, recent Git subjects and IDs, local branch
-status, warnings and pending decision titles. It includes the machine-wide
+status, warnings and pending decision titles. For events carrying a shared
+work ID it also records that ID, repository, timestamp, kind, status and
+revision identifiers. It does not copy local work titles or session IDs.
+Use the same ID with `toimija run --work-id <ID> -- codex` to continue work.
+It includes the machine-wide
 Ohjaa queue, not just proposals for the named checkouts. No transcripts.
 
 The command uses local Git, Sykli and Ohjaa without fetching. Exit 0 means

@@ -24,7 +24,29 @@ An installed Leon.app opens the same view from Finder.
 **Express** opens on a graph. Read left to right: recent change → repository
 and pull request → recorded checks and review → outcome. Select a row to
 see the branch tip's subject, when available, and open individual events.
-Each checkout contributes its tip. A Git merge naming the same owner and branch
+When a launch has a shared work ID, Express groups the tagged events first,
+one row per store, newest work first. Expand a title for its full ID and
+**All events**. To continue in a different session or on another laptop:
+
+```sh
+toimija run --intent "Repair login" --remember-intent -- codex
+toimija run --work-id <ID> -- codex
+```
+
+Nested launches inherit the ID. It is an advisory link, not a cause, a
+permission or a declaration that the goal is complete. A workspace launch
+appears here once a selected store records that ID. A recorded proposal
+does not establish that it still needs a decision. A check can have a
+result even when the branch has no proof for that commit.
+
+Titles are read from Toimija's local state (`TOIMIJA_STATE_DIR`, otherwise
+`$XDG_STATE_HOME/toimija` or `~/.local/state/toimija`, under `.toimija/work/`).
+Only IDs are indexed, never titles. A saved Linux report can show the same
+ID on both machines; only the selected machine's results are displayed.
+If that ID is already in the Mac's history, its local title can label the
+saved row. No copy or sync of local titles. Untagged history is not assigned an ID.
+
+Each checkout also contributes its tip. A Git merge naming the same owner and branch
 can also bring in the newest matching merge from another checkout's last three
 commits. This is a shared name, not proof of shared intent or causation.
 

@@ -41,6 +41,31 @@ pub(crate) fn chain() -> Vec<Event> {
 }
 
 #[test]
+fn shared_work_reaches_another_checkout_without_becoming_a_parent() {
+    let id = "wid.0123456789abcdef0123456789abcdef";
+    let mut launch = event(
+        "work-101-2",
+        "toimija",
+        "work.started",
+        json!({"session":"101-2"}),
+    );
+    launch["correlation_keys"] = json!(["101-2", id]);
+    let a = Event::parse("alpha", false, &launch).unwrap();
+    let mut review = event(
+        "review-1",
+        "sykli",
+        "review.verdict",
+        json!({"commit":"c".repeat(40),"tree":"a".repeat(40),"base":"b".repeat(40),"verdict":"fine"}),
+    );
+    review["correlation_keys"] = json!([id]);
+    let b = Event::parse("beta", false, &review).unwrap();
+    assert_eq!(link(&a, &b, &[], true), Some(Link::Shared("SHARED WORK")));
+    assert!(b.operation.is_empty());
+    review["correlation_keys"] = json!([id, "wid.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+    assert!(Event::parse("beta", false, &review).is_none());
+}
+
+#[test]
 fn retry_and_duplicate_are_different() {
     let mut records = chain();
     let edges = |r: &[Event]| link(&r[1], &r[2], r, true);

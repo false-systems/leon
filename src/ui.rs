@@ -59,7 +59,7 @@ impl Tab {
         match self {
             Self::All => true,
             Self::Signals => e.problem(),
-            Self::Work => !e.operation.is_empty(),
+            Self::Work => !e.work.is_empty() || !e.operation.is_empty(),
             Self::Knowledge => e.source == "ohjaa",
             Self::Briefing | Self::Library => false,
         }
@@ -141,6 +141,9 @@ impl<F> Leon<F> {
     fn partial_links(&self) -> bool {
         !self.warnings.is_empty()
             && self.selected.is_some_and(|i| {
+                if !self.data.events[i].work.is_empty() {
+                    return true;
+                }
                 self.data
                     .partial_links(&self.data.events[i].repo, self.cutoff)
             })
@@ -169,6 +172,11 @@ impl<F> Leon<F> {
                         || self.repo.as_ref().is_none_or(|r| *r == e.repo))
                     && (self.query.is_empty()
                         || e.matches(&self.query)
+                        || self
+                            .data
+                            .titles
+                            .get(&e.work)
+                            .is_some_and(|s| s.to_lowercase().contains(&self.query))
                         || self
                             .data
                             .subjects
@@ -205,7 +213,12 @@ impl<F> Leon<F> {
         let other = edges
             .iter()
             .map(|(i, _)| &self.data.events[*i])
-            .filter(|e| e.kind == counterpart && !e.tree.is_empty() && e.tree == event.tree)
+            .filter(|e| {
+                e.repo == event.repo
+                    && e.kind == counterpart
+                    && !e.tree.is_empty()
+                    && e.tree == event.tree
+            })
             .min_by_key(|e| (e.at - event.at).abs())?;
         let when = match other.at.cmp(&event.at) {
             std::cmp::Ordering::Less => "Earlier",
@@ -239,6 +252,9 @@ impl<F> Leon<F> {
                 .iter()
                 .position(|e| e.repo == old.repo && e.id == old.id)
         });
+        if self.data.events != data.events && !self.brief.show_linux {
+            self.brief.open_row = None;
+        }
         self.data = data;
         if self
             .repo
@@ -271,7 +287,14 @@ impl<F> Leon<F> {
         self.scroll.scroll_to_item(next);
     }
     fn follow(&mut self, index: usize) {
-        if self.tab != Tab::Knowledge {
+        if self
+            .repo
+            .as_ref()
+            .is_some_and(|r| *r != self.data.events[index].repo)
+        {
+            self.repo = None;
+        }
+        if self.tab != Tab::Knowledge || self.data.events[index].source != "ohjaa" {
             self.tab = Tab::All;
         }
         self.query.clear();
@@ -636,6 +659,7 @@ impl Leon {
             ("SOURCE", &e.source),
             ("DETAIL", &e.detail),
             ("AGENT", &e.agent),
+            ("WORK ID", &e.work),
             ("OPERATION", &e.operation),
             ("SESSION", &e.session),
             ("COMMIT", &e.commit),
@@ -660,7 +684,7 @@ impl Leon {
             let other = &self.data.events[j];
             info = info.child(button(
                 ("inspect-link", j),
-                format!("{}  /  {}", l.label(), other.status),
+                format!("{}  /  {}  /  {}", other.repo, l.label(), other.status),
                 false,
                 cx,
                 move |s| s.follow(j),

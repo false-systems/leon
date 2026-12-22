@@ -5,11 +5,15 @@ pub(super) enum At {
     Commit,
     Tip,
     Files,
+    Work,
 }
 
 impl At {
     pub fn label(self, event: &Event, tree: &str) -> &'static str {
         match (self, event.tree.as_str()) {
+            (Self::Work, "") => "same work",
+            (Self::Work, t) if t == tree => "same work · same files",
+            (Self::Work, _) => "same work · other files",
             (Self::Files, _) => "same files",
             (Self::Commit, "") => "commit",
             (Self::Tip, "") => "branch tip",
@@ -46,6 +50,36 @@ impl<'a> Records<'a> {
             rows,
             partial: data.incomplete.contains(repo),
             tree: &change.tree,
+        }
+    }
+
+    pub fn for_work(data: &'a Snapshot, repo: &str, id: &str, change: Option<&'a Change>) -> Self {
+        let rows: Vec<_> = data
+            .events
+            .iter()
+            .filter(|e| e.repo == repo && e.work == id)
+            .map(|e| (e, At::Work))
+            .collect();
+        let tree = change
+            .map(|c| c.tree.as_str())
+            .or_else(|| {
+                let latest = rows
+                    .iter()
+                    .map(|(e, _)| *e)
+                    .find(|e| e.kind != "work.started")?;
+                if latest.tree.is_empty() {
+                    return None;
+                }
+                (!rows
+                    .iter()
+                    .any(|(e, _)| e.at == latest.at && !e.tree.is_empty() && latest.tree != e.tree))
+                .then_some(latest.tree.as_str())
+            })
+            .unwrap_or("");
+        Self {
+            rows,
+            tree,
+            partial: data.incomplete.contains(repo),
         }
     }
 

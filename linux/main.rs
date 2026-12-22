@@ -3,6 +3,8 @@
 mod brief;
 #[path = "../src/local.rs"]
 mod local;
+#[path = "../src/raw.rs"]
+mod raw;
 
 use brief::Brief;
 use serde_json::json;
@@ -49,7 +51,32 @@ fn export() -> Result<u8, Box<dyn std::error::Error>> {
         return Err("Specify at least one Git checkout".into());
     }
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
-    let b = Brief::read(&paths);
+    let mut b = Brief::read(&paths);
+    let mut events = vec![];
+    for (name, path) in &paths {
+        if let Some(root) = local::git_dir(path) {
+            raw::scan(&mut events, &mut b.warnings, name, &root, false);
+        } else {
+            b.warnings.push(format!("{name}: event store unavailable"));
+        }
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+    {
+        raw::scan(
+            &mut events,
+            &mut b.warnings,
+            "Ohjaa home",
+            &config.join("ohjaa"),
+            true,
+        );
+    } else {
+        b.warnings.push("Ohjaa home unavailable".into());
+    }
+    let work:Vec<_>=events.iter().filter(|e|!e.work.is_empty()).map(|e|
+        json!({"work":e.work,"repo":e.repo,"at":e.at.to_rfc3339(),"kind":e.kind,"status":e.status,"commit":e.commit,"tree":e.tree})).collect();
     let repos: Vec<_> = b
         .repos
         .iter()
@@ -62,7 +89,7 @@ fn export() -> Result<u8, Box<dyn std::error::Error>> {
         })
         .collect();
     let bytes = serde_json::to_vec_pretty(&json!({
-        "schema":"leon-linux.v1", "host":host.trim(), "stamp":b.stamp, "repos":repos,
+        "schema":"leon-linux.v1", "host":host.trim(), "stamp":b.stamp, "repos":repos, "work":work,
         "decisions":b.decisions, "blocked":b.blocked, "other":b.other, "warnings":b.warnings
     }))?;
     if bytes.len() > 1024 * 1024 {

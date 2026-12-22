@@ -1,189 +1,6 @@
-use chrono::{DateTime, Utc};
-use serde_json::Value;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Event {
-    pub repo: String,
-    pub id: String,
-    pub at: DateTime<Utc>,
-    pub source: String,
-    pub kind: String,
-    pub status: String,
-    pub parent: String,
-    pub operation: String,
-    pub session: String,
-    pub agent: String,
-    pub commit: String,
-    pub tree: String,
-    pub run: String,
-    pub topic: String,
-    pub detail: String,
-}
-
-fn token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && !s.starts_with('.')
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.@+".contains(&c))
-}
-
-fn digest(s: &str) -> bool {
-    matches!(s.len(), 40 | 64)
-        && s.bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-}
-
-fn key(v: &Value) -> Option<&str> {
-    v.as_str().filter(|s| token(s))
-}
+pub use crate::raw::Event;
 
 impl Event {
-    pub fn parse(repo: &str, machine: bool, v: &Value) -> Option<Self> {
-        let kind = v["type"].as_str()?;
-        let source = v["source"].as_str()?;
-        if (source == "ohjaa") != machine
-            || v["schema_id"] != format!("sdlc.{kind}")
-            || v["schema_version"] != "1"
-            || !matches!(
-                v["severity"].as_str()?,
-                "debug" | "info" | "warning" | "error" | "critical"
-            )
-            || v.get("enrichment_state").is_some_and(|s| s != "raw")
-        {
-            return None;
-        }
-        let d = &v["data"];
-        let keys = match v.get("correlation_keys") {
-            Some(k) => k.as_array()?.iter().map(key).collect::<Option<Vec<_>>>()?,
-            None => vec![],
-        };
-        let mut e = Self {
-            repo: repo.into(),
-            id: key(&v["id"])?.into(),
-            at: DateTime::parse_from_rfc3339(v["timestamp"].as_str()?)
-                .ok()?
-                .to_utc(),
-            source: source.into(),
-            kind: kind.into(),
-            ..Self::default()
-        };
-        if !v["causation_id"].is_null() {
-            e.parent = key(&v["causation_id"])?.into()
-        }
-        let hash = |field: &str| d[field].as_str().filter(|s| digest(s));
-        let choice =
-            |field: &str, options: &[&str]| d[field].as_str().filter(|s| options.contains(s));
-        e.status = match (source, kind) {
-            ("toimija", "work.started") => {
-                let op = key(&d["session"])?;
-                if e.id != format!("work-{op}") || !keys.contains(&op) || !e.parent.is_empty() {
-                    return None;
-                }
-                e.operation = op.into();
-                if !d["program"].is_null() {
-                    e.agent = key(&d["program"])?.into();
-                }
-                "started"
-            }
-            ("sykli", "check.finished") => {
-                if !digest(&e.id) || e.id.len() != 64 {
-                    return None;
-                }
-                e.tree = hash("tree")?.into();
-                let dirty = d["dirty"].as_bool()?;
-                if dirty {
-                    e.detail = "Uncommitted tree".into();
-                }
-                if !d.get("commit")?.is_null() {
-                    if dirty {
-                        return None;
-                    }
-                    e.commit = hash("commit")?.into();
-                }
-                if !d.get("run")?.is_null() {
-                    e.run = hash("run")?.into();
-                    if e.run.len() != 64 {
-                        return None;
-                    }
-                }
-                if let Some(op) = e
-                    .parent
-                    .strip_prefix("work-")
-                    .filter(|op| keys.contains(op))
-                {
-                    e.operation = op.into();
-                }
-                choice(
-                    "outcome",
-                    &[
-                        "passed", "failed", "partial", "cached", "blocked", "errored",
-                    ],
-                )?
-            }
-            ("sykli", "review.verdict") => {
-                e.commit = hash("commit")?.into();
-                e.tree = hash("tree")?.into();
-                e.detail = format!("Base {}", hash("base")?);
-                if let [op] = keys.as_slice() {
-                    e.operation = op.to_string();
-                }
-                choice("verdict", &["fine", "look", "blocking"])?
-            }
-            ("sykli", "land.merged") => {
-                e.commit = hash("commit")?.into();
-                let branch = d["target"].as_str()?;
-                if !branch.split('/').all(token) {
-                    return None;
-                }
-                e.detail = format!("#{} → {branch}", d["pr"].as_u64()?);
-                "merged"
-            }
-            ("vessa", "session.traced") => {
-                e.commit = hash("commit")?.into();
-                e.agent = key(&d["agent"])?.into();
-                e.session = key(&d["session"])?.into();
-                if e.id != format!("{}-{}-{}", e.agent, e.session, e.commit)
-                    || !keys.contains(&e.session.as_str())
-                {
-                    return None;
-                }
-                if let Some(op) = d.get("operation") {
-                    let op = key(op)?;
-                    if keys.contains(&op) {
-                        e.operation = op.into();
-                    } else {
-                        e.detail = "Operation missing from correlation keys".into();
-                    }
-                }
-                if let Some(run) = d.get("run") {
-                    e.run = run.as_str().filter(|s| s.len() == 64 && digest(s))?.into();
-                }
-                if d["link_missing"] == true {
-                    e.detail = "Check link unavailable".into();
-                }
-                "traced"
-            }
-            ("ohjaa", "knowledge.proposed" | "knowledge.accepted") => {
-                e.topic = keys.first()?.to_string();
-                e.detail = format!(
-                    "{} · {} · {}",
-                    key(&d["scope"])?,
-                    key(&d["kind"])?,
-                    key(&d["id"])?
-                );
-                if kind == "knowledge.accepted" {
-                    "accepted"
-                } else {
-                    "proposed"
-                }
-            }
-            _ => return None,
-        }
-        .into();
-        Some(e)
-    }
-
     pub fn name(&self) -> &'static str {
         match self.kind.as_str() {
             "work.started" => "Agent session",
@@ -204,7 +21,11 @@ impl Event {
         };
         match self.kind.as_str() {
             "work.started" => format!("{agent} started a session"),
+            "session.traced" if self.agent.is_empty() => {
+                "Vessa linked a session to this commit".into()
+            }
             "session.traced" => format!("Vessa linked a {agent} session to this commit"),
+            "land.merged" if self.detail.is_empty() => "Merge observed".into(),
             "land.merged" => format!("Pull request {} merged", self.detail),
             "knowledge.proposed" => "New knowledge proposed".into(),
             "knowledge.accepted" => "Knowledge accepted".into(),
@@ -278,6 +99,7 @@ impl Event {
             &self.kind,
             &self.status,
             &self.operation,
+            &self.work,
             &self.agent,
             &self.session,
             &self.commit,
@@ -309,7 +131,8 @@ impl Link {
             Self::Child => "Names the selected event as its parent".into(),
             Self::Shared("SAME COMMIT") => format!("Same commit · {}", short(&e.commit)),
             Self::Shared("SAME TREE") => format!("Same file snapshot · {}", short(&e.tree)),
-            Self::Shared("SAME WORK") => format!("Same work ID · {}", e.operation),
+            Self::Shared("SAME WORK") => format!("Same operation · {}", e.operation),
+            Self::Shared("SHARED WORK") => format!("{} · {}", e.repo, e.work),
             Self::Shared("SAME TOPIC") => format!("Same Ohjaa topic · {}", e.topic),
             Self::Shared(_) => format!("Same agent session · {}", e.session),
         }
@@ -349,7 +172,11 @@ pub fn parent<'a>(e: &Event, events: &'a [Event]) -> Option<&'a Event> {
 }
 
 pub fn link(a: &Event, b: &Event, events: &[Event], complete: bool) -> Option<Link> {
-    if a.repo != b.repo || a.id == b.id {
+    let work = (!a.work.is_empty() && a.work == b.work).then_some(Link::Shared("SHARED WORK"));
+    if a.repo != b.repo {
+        return work;
+    }
+    if a.id == b.id {
         return None;
     }
     if complete {
@@ -371,5 +198,5 @@ pub fn link(a: &Event, b: &Event, events: &[Event], complete: bool) -> Option<Li
             return Some(Link::Shared(label));
         }
     }
-    None
+    work
 }

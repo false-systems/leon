@@ -27,6 +27,7 @@ impl Outcome {
 }
 
 struct Leg {
+    store: Option<String>,
     node: String,
     outcome: Outcome,
     why: String,
@@ -34,6 +35,8 @@ struct Leg {
     checkout: Option<(usize, usize)>,
 }
 struct Task {
+    also: Option<String>,
+    work: Option<String>,
     text: String,
     reference: Option<String>,
     legs: Vec<Leg>,
@@ -119,6 +122,7 @@ fn leg(data: &Brief, i: usize, j: usize) -> Leg {
         (Outcome::Open, "not at base")
     };
     Leg {
+        store: None,
         node,
         outcome,
         why: if outcome == Outcome::Stuck
@@ -162,6 +166,8 @@ fn graph(data: &Brief) -> Vec<Task> {
             .map(heading)
             .unwrap_or_else(|| format!("{} checkout", repo.name));
         tasks.push(Task {
+            also: None,
+            work: None,
             text,
             reference,
             legs,
@@ -170,6 +176,167 @@ fn graph(data: &Brief) -> Vec<Task> {
     tasks.sort_by_key(|t| t.legs.iter().all(|l| l.outcome == Outcome::Done));
     tasks
 }
+// A newer check can supersede an earlier check, not a blocking review.
+// Each lane is ordered newest first, on the same recorded revision only.
+fn recorded_hold(rows: &[&Event], recent: &Event) -> Option<&'static str> {
+    for kind in ["review.verdict", "check.finished"] {
+        let mut lane = rows.iter().copied().filter(|e| {
+            e.repo == recent.repo
+                && e.kind == kind
+                && (if recent.commit.is_empty() {
+                    !recent.tree.is_empty() && e.tree == recent.tree
+                } else {
+                    e.commit == recent.commit
+                })
+        });
+        let Some(latest) = lane.next() else { continue };
+        for e in std::iter::once(latest).chain(lane.take_while(|e| e.at == latest.at)) {
+            match e.status.as_str() {
+                "blocking" => return Some("recorded block"),
+                "failed" | "errored" | "blocked" => return Some("recorded failure"),
+                _ => (),
+            }
+        }
+    }
+    None
+}
+
+// A work ID joins observations, not proof. Only a named revision can borrow
+// an outcome from Git; never attach a checkout by time, name or matching files.
+fn by_work(data: &Brief, events: &[Event], local: Option<&Snapshot>) -> Vec<Task> {
+    let mut tasks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut covered = std::collections::HashSet::new();
+    for first in events.iter().filter(|e| !e.work.is_empty()) {
+        if !seen.insert(&first.work) {
+            continue;
+        }
+        let rows: Vec<_> = events.iter().filter(|e| e.work == first.work).collect();
+        let mut text = local.and_then(|s| s.titles.get(&first.work)).cloned();
+        let mut legs = vec![];
+        let mut repos = std::collections::HashSet::new();
+        for row in &rows {
+            if !repos.insert(&row.repo) {
+                continue;
+            }
+            let recent = rows
+                .iter()
+                .copied()
+                .find(|e| e.repo == row.repo && e.kind != "work.started")
+                .unwrap_or(row);
+            let revision = data.repos.iter().enumerate().find_map(|(i, r)| {
+                if r.name != row.repo || recent.commit.is_empty() {
+                    return None;
+                }
+                r.changes
+                    .iter()
+                    .position(|c| {
+                        c.id == recent.commit || c.merged_tip.as_ref() == Some(&recent.commit)
+                    })
+                    .map(|j| (i, j))
+            });
+            let mut item = if let Some((i, j)) = revision {
+                covered.insert((i, j));
+                text.get_or_insert_with(|| heading(&data.repos[i].changes[j]));
+                leg(data, i, j)
+            } else {
+                let why = match recent.status.as_str() {
+                    "failed" => "last check failed",
+                    "blocking" => "review blocked",
+                    "blocked" => "check blocked",
+                    "errored" => "check error",
+                    "accepted" => "decision recorded",
+                    "merged" => "merge recorded",
+                    "proposed" => "proposal recorded",
+                    "started" => "session started",
+                    "traced" => "commit traced",
+                    "fine" => "reviewed",
+                    "look" => "review flagged",
+                    "partial" => "partial checks",
+                    "passed" => "checks passed",
+                    "cached" => "checks reused",
+                    _ => "no current result",
+                };
+                let incomplete = local.is_some_and(|s| s.incomplete.contains(&recent.repo));
+                let outcome = if incomplete {
+                    Outcome::Unknown
+                } else if matches!(
+                    recent.status.as_str(),
+                    "failed" | "blocked" | "errored" | "blocking"
+                ) {
+                    Outcome::Stuck
+                } else {
+                    Outcome::Open
+                };
+                Leg {
+                    node: recent.repo.clone(),
+                    outcome,
+                    why: why.into(),
+                    detail: format!(
+                        "{} · {} UTC",
+                        recent.headline(),
+                        recent.at.format("%d %b %H:%M")
+                    ),
+                    checkout: None,
+                    store: None,
+                }
+            };
+            if local.is_none() {
+                // Saved reports have no interactive event inspector. Keep
+                // their observations separate from the checkout assessment.
+                for e in rows.iter().filter(|e| e.repo == recent.repo) {
+                    if revision.is_none() && std::ptr::eq(*e, recent) {
+                        continue;
+                    }
+                    let result = e.headline();
+                    item.detail
+                        .push_str(&format!("\n{} UTC · {result}", e.at.format("%d %b %H:%M")));
+                }
+            }
+            if matches!(
+                item.outcome,
+                Outcome::Open | Outcome::Unknown | Outcome::Waiting
+            ) && !local.is_some_and(|s| s.incomplete.contains(&recent.repo))
+                && let Some(reason) = recorded_hold(&rows, recent)
+            {
+                item.why = if item.outcome == Outcome::Waiting {
+                    format!("approval + {}", reason.trim_start_matches("recorded "))
+                } else {
+                    reason.to_owned()
+                };
+                item.outcome = Outcome::Stuck;
+            }
+            if item.why == "no proof for this commit" {
+                item.why = "commit lacks proof".into();
+            }
+            item.store = Some(recent.repo.clone());
+            legs.push(item);
+        }
+        let text = text
+            .or_else(|| {
+                local
+                    .and_then(|s| rows.iter().find_map(|e| s.subjects.get(e)))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("Work {}", &first.work[4..12]));
+        tasks.push(Task {
+            also: None,
+            text,
+            work: Some(first.work.clone()),
+            reference: None,
+            legs,
+        });
+    }
+    for mut task in graph(data) {
+        task.legs
+            .retain(|l| l.checkout.is_none_or(|key| !covered.contains(&key)));
+        if !task.legs.is_empty() {
+            tasks.push(task);
+        }
+    }
+    tasks
+}
+
 // A decision and a blocker can describe the same approval. Only collapse
 // that explicit relation; matching titles are not evidence of shared work.
 struct Route {
@@ -387,6 +554,10 @@ fn work_row(
         .legs
         .iter()
         .map(|leg| {
+            if let (Some(id), Some(repo)) = (&task.work, &leg.store) {
+                let change = leg.checkout.map(|(i, j)| &data.repos[i].changes[j]);
+                return Some(records::Records::for_work(history?, repo, id, change));
+            }
             let (repo, change) = leg.checkout?;
             let r = &data.repos[repo];
             Some(records::Records::read(
@@ -417,7 +588,13 @@ fn work_row(
                         .line_height(px(32.))
                         .line_clamp(2),
                 )
-                .when(task.legs.len() > 1, |s| {
+                .when_some(task.work.as_ref(), |s, id| {
+                    s.child(label(format!("WORK   /   {}", &id[4..12]), SILVER))
+                        .when_some(task.also.clone(), |s, also| {
+                            s.child(label(also, AMBER).truncate())
+                        })
+                })
+                .when(task.work.is_none() && task.legs.len() > 1, |s| {
                     s.child(label("SAME BRANCH NAME", SILVER))
                 }),
         );
@@ -474,11 +651,31 @@ fn work_row(
             .bg(rgb(SLEEVE))
             .text_color(rgb(INK))
             .flex_none();
+        if let Some(work) = task.work {
+            let mut line = row().gap_4().child(label(work.clone(), MUTED));
+            if !linux {
+                line = line.child(button(
+                    ("work-history", i),
+                    "ALL EVENTS  →",
+                    false,
+                    cx,
+                    move |v| {
+                        v.switch(Tab::Work);
+                        v.query = work.clone();
+                        v.reset_filter();
+                    },
+                ));
+            }
+            details = details.child(line).child(title(task.text)).child(label(
+                "Same declared work. Each outcome describes one checkout, not the whole goal.",
+                MUTED,
+            ));
+        }
         if let Some(source) = task.reference {
             details = details.child(label(format!("GIT MERGE SOURCE   /   {source}"), MUTED));
         }
         if let Some(snapshot) = history {
-            let mut note = "Check and review show local history for identical files. A dash means no matching record.".to_owned();
+            let mut note = "Check and review show recorded results for the same files, not proof for the commit. A dash means no match.".to_owned();
             let mut checks = records
                 .iter()
                 .flatten()
@@ -506,10 +703,12 @@ fn work_row(
             {
                 detail = format!("{subject}\n{detail}");
             }
-            if matches!(
-                leg.outcome,
-                Outcome::Stuck | Outcome::Waiting | Outcome::Open
-            ) {
+            if leg.checkout.is_some()
+                && matches!(
+                    leg.outcome,
+                    Outcome::Stuck | Outcome::Waiting | Outcome::Open
+                )
+            {
                 detail.push_str(if linux {
                     "\nOn the Linux laptop, check this branch with sykli status."
                 } else {
@@ -572,7 +771,35 @@ pub(super) fn page(
 ) -> Div {
     let state = &view.brief;
     let history = (!linux).then_some(&view.data);
-    let mut tasks = graph(data);
+    let events = if linux {
+        state.laptop.as_ref().map_or(&[][..], |l| l.work.as_slice())
+    } else {
+        &view.data.events
+    };
+    let mut tasks = by_work(data, events, history);
+    if let Some(laptop) = &state.laptop {
+        let other = if linux {
+            &view.data.events
+        } else {
+            &laptop.work
+        };
+        for task in &mut tasks {
+            if let Some(id) = &task.work
+                && other.iter().any(|e| e.work == *id)
+            {
+                task.also = Some(if linux {
+                    if let Some(title) = view.data.titles.get(id) {
+                        task.text = title.clone();
+                        "ALSO ON THIS MAC · LOCAL TITLE".into()
+                    } else {
+                        "ALSO ON THIS MAC".into()
+                    }
+                } else {
+                    format!("ALSO ON {}", laptop.host)
+                });
+            }
+        }
+    }
     let mut proposals = vec![];
     for route in routes(data) {
         if route.status == "Proposal" {
@@ -585,9 +812,12 @@ pub(super) fn page(
             Outcome::Stuck
         };
         tasks.push(Task {
+            also: None,
+            work: None,
             text: route.text,
             reference: None,
             legs: vec![Leg {
+                store: None,
                 node: "Sykli".into(),
                 outcome: status,
                 why: route.status.into(),
@@ -732,6 +962,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_saved_blocking_verdict_is_visible_even_when_the_check_passed() {
+        let mut r = repo("demo", "team/branch");
+        r.ahead = None;
+        let b = Brief {
+            repos: vec![r],
+            ..Default::default()
+        };
+        let e = super::Event {
+            repo: "demo".into(),
+            work: "wid.0123456789abcdef0123456789abcdef".into(),
+            kind: "review.verdict".into(),
+            status: "blocking".into(),
+            commit: "tip".into(),
+            ..Default::default()
+        };
+        let check = super::Event {
+            kind: "check.finished".into(),
+            status: "passed".into(),
+            at: e.at + chrono::Duration::seconds(1),
+            ..e.clone()
+        };
+        let tasks = super::by_work(&b, &[check.clone(), e.clone()], None);
+        let row = &tasks[0].legs[0];
+        assert_eq!(row.outcome, Outcome::Stuck);
+        assert!(row.detail.contains("blocking"));
+        let mut b = b;
+        b.blocked.push("demo / main: waiting for approval".into());
+        let tasks = super::by_work(&b, &[check.clone(), e.clone()], None);
+        assert_eq!(tasks[0].legs[0].outcome, Outcome::Stuck);
+        assert!(tasks[0].legs[0].why.contains("approval"));
+        b.blocked.clear();
+        let fine = super::Event {
+            status: "fine".into(),
+            at: check.at + chrono::Duration::seconds(1),
+            ..e.clone()
+        };
+        let tasks = super::by_work(&b, &[fine, check, e.clone()], None);
+        assert_eq!(tasks[0].legs[0].outcome, Outcome::Unknown);
+        let merged = super::Event {
+            kind: "land.merged".into(),
+            status: "merged".into(),
+            commit: "old".into(),
+            ..e
+        };
+        let tasks = super::by_work(&b, &[merged], None);
+        assert!(tasks[0].legs[0].detail.contains("Merge observed"));
+    }
+
+    #[test]
+    fn declared_work_connects_unrelated_branches_but_not_other_sessions_or_unverified_trees() {
+        let b = Brief {
+            repos: vec![repo("a", "team/new"), repo("b", "team/other")],
+            ..Default::default()
+        };
+        let id = "wid.0123456789abcdef0123456789abcdef";
+        let mut history = super::Snapshot::default();
+        history.titles.insert(id.into(), "Fix login".into());
+        let event = super::Event {
+            repo: "a".into(),
+            work: id.into(),
+            kind: "review.verdict".into(),
+            commit: "tip".into(),
+            tree: "different".into(),
+            status: "fine".into(),
+            ..Default::default()
+        };
+        history.events = vec![
+            event.clone(),
+            super::Event {
+                repo: "b".into(),
+                ..event.clone()
+            },
+            super::Event {
+                repo: "a".into(),
+                work: "wid.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                commit: String::new(),
+                kind: "check.finished".into(),
+                status: "failed".into(),
+                ..event
+            },
+        ];
+        let tasks = super::by_work(&b, &history.events, Some(&history));
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].text, "Fix login");
+        assert_eq!(tasks[0].legs.len(), 2);
+        assert_eq!(tasks[1].legs[0].outcome, Outcome::Stuck);
+        let r = super::records::Records::for_work(&history, "a", id, Some(&b.repos[0].changes[0]));
+        assert_eq!(r.result("review.verdict"), "—");
+        assert_eq!(r.rows.len(), 1);
+    }
     #[test]
     fn exact_source_connects_only_real_matches_and_limits_failures_to_the_tip() {
         let mut b = Brief::default();

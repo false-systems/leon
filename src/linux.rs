@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 
 pub struct Laptop {
+    pub work: Vec<crate::raw::Event>,
     pub host: String,
     pub data: Brief,
 }
@@ -59,7 +60,11 @@ fn parse(v: &Value) -> Option<Laptop> {
                 stamp: c["stamp"].as_str()?.into(),
                 id: c["id"].as_str()?.into(),
                 subject: c["subject"].as_str()?.into(),
-                merged_tip: None,
+                merged_tip: match &c["merged_tip"] {
+                    Value::Null => None,
+                    Value::String(tip) if crate::raw::digest(tip) => Some(tip.clone()),
+                    _ => return None,
+                },
                 merge_ref: None,
             });
         }
@@ -94,7 +99,54 @@ fn parse(v: &Value) -> Option<Laptop> {
         data.warnings
             .push("The saved report has incomplete checkout information.".into());
     }
+    let mut work = vec![];
+    if let Some(rows) = v.get("work") {
+        for row in rows.as_array()? {
+            let field = |key: &str| row[key].as_str();
+            let id = field("work")?;
+            let repo = field("repo")?;
+            let kind = field("kind")?;
+            let status = field("status")?;
+            let commit = field("commit")?;
+            let tree = field("tree")?;
+            if !crate::raw::valid_work_id(id)
+                || !(repo == "Ohjaa home" || data.repos.iter().any(|r| r.name == repo))
+                || ![commit, tree]
+                    .into_iter()
+                    .all(|s| s.is_empty() || crate::raw::digest(s))
+            {
+                return None;
+            }
+            match (kind, status, repo == "Ohjaa home") {
+                (
+                    "check.finished",
+                    "passed" | "failed" | "blocked" | "partial" | "errored" | "cached",
+                    false,
+                ) if !tree.is_empty() => (),
+                ("review.verdict", "fine" | "look" | "blocking", false)
+                    if !tree.is_empty() && !commit.is_empty() => {}
+                ("session.traced", "traced", false) | ("land.merged", "merged", false)
+                    if !commit.is_empty() => {}
+                ("work.started", "started", false)
+                | ("knowledge.proposed", "proposed", true)
+                | ("knowledge.accepted", "accepted", true) => (),
+                _ => return None,
+            }
+            work.push(crate::raw::Event {
+                work: id.into(),
+                repo: repo.into(),
+                kind: kind.into(),
+                status: status.into(),
+                commit: commit.into(),
+                tree: tree.into(),
+                at: field("at")?.parse().ok()?,
+                ..Default::default()
+            });
+        }
+        work.sort_by_key(|e| std::cmp::Reverse(e.at));
+    }
     Some(Laptop {
+        work,
         host: host.to_owned(),
         data,
     })
@@ -126,6 +178,32 @@ mod tests {
                 .iter()
                 .any(|b| b.starts_with("two / main: "))
         );
+    }
+
+    #[test]
+    fn saved_work_is_scoped_to_the_reporting_machine() {
+        let mut v = serde_json::json!({"schema":"leon-linux.v1","host":"second","stamp":"2026-12-22  12:45:00 UTC",
+          "decisions":[],"blocked":[],"other":[],"warnings":["partial"],
+          "repos":[{"name":"demo","branch":"main","proof":"unknown","status_known":false,"changes":[]}],
+          "work":[{"repo":"demo","work":"wid.0123456789abcdef0123456789abcdef","kind":"check.finished","status":"passed","at":"2026-12-22T11:00:00Z","tree":"a".repeat(40),"commit":""}]});
+        let report = parse(&v).unwrap();
+        assert_eq!(report.work.len(), 1);
+        let mut landed = v.clone();
+        let tip = "a".repeat(40);
+        landed["repos"][0]["changes"] =
+            serde_json::json!([{"id":"merge","stamp":"now","subject":"title","merged_tip":tip}]);
+        let c = parse(&landed).unwrap();
+        assert_eq!(c.data.repos[0].changes[0].merged_tip.as_ref(), Some(&tip));
+        landed["work"][0]["kind"] = "land.merged".into();
+        landed["work"][0]["status"] = "merged".into();
+        landed["work"][0]["commit"] = tip.into();
+        assert!(parse(&landed).is_some());
+        assert_eq!(report.work[0].work, "wid.0123456789abcdef0123456789abcdef");
+        v["work"][0]["repo"] = "elsewhere".into();
+        assert!(parse(&v).is_none());
+        v["work"][0]["repo"] = "demo".into();
+        v["work"][0]["work"] = "../not-work".into();
+        assert!(parse(&v).is_none());
     }
 
     #[test]

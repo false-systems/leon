@@ -77,7 +77,7 @@ enum Focus {
 
 #[derive(Default)]
 pub(super) struct State {
-    open_row: Option<usize>,
+    pub(super) open_row: Option<usize>,
     checkouts: bool,
     data: Option<Brief>,
     loading: bool,
@@ -85,7 +85,7 @@ pub(super) struct State {
     focus: Focus,
     scroll: ScrollHandle,
     laptop: Option<crate::linux::Laptop>,
-    show_linux: bool,
+    pub(super) show_linux: bool,
     error: Option<String>,
 }
 
@@ -513,6 +513,7 @@ mod tests {
         v.brief.finish_import(Ok(crate::linux::Laptop {
             host: "linux".into(),
             data: Default::default(),
+            work: vec![],
         }));
         v.brief.checkouts = true;
         v.switch(Tab::Briefing);
@@ -525,6 +526,7 @@ mod tests {
         state.finish_import(Ok(crate::linux::Laptop {
             host: "old".into(),
             data: Default::default(),
+            work: vec![],
         }));
         state
             .scroll

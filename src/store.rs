@@ -13,6 +13,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Snapshot {
     pub events: Vec<Event>,
     // Display only; never part of sync or the on-disk schema.
+    pub titles: std::collections::BTreeMap<String, String>,
     pub subjects: crate::context::Subjects,
     pub repos: Vec<String>,
     pub gaps: Vec<String>,
@@ -35,60 +36,55 @@ impl Snapshot {
 
     fn scan(&mut self, repo: &str, root: &Path, machine: bool) {
         self.repos.push(repo.into());
-        let mut dir = root.to_owned();
-        if !machine {
-            dir.push("false");
+        let before = self.gaps.len();
+        crate::raw::scan(&mut self.events, &mut self.gaps, repo, root, machine);
+        if self.gaps.len() != before {
+            self.incomplete.insert(repo.to_owned());
         }
-        for path in [&dir, &dir.join("occurrences")] {
-            match fs::symlink_metadata(path) {
-                Ok(m) if m.is_dir() => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-                _ => return self.gap(repo, "Cannot read event directory safely"),
-            }
-        }
-        let Ok(entries) = fs::read_dir(dir.join("occurrences")) else {
-            return self.gap(repo, "Cannot list events");
+    }
+
+    fn load_titles(&mut self) {
+        let path = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
         };
-        let mut missed = 0;
-        let mut count = 0;
-        for entry in entries {
-            let Ok(entry) = entry else {
-                missed += 1;
-                continue;
-            };
-            let path = entry.path();
-            if path.extension().is_none_or(|x| x != "json") {
-                continue;
-            }
-            count += 1;
-            if count > 200 {
-                self.gap(repo, "More than 200 event files; read truncated");
-                break;
-            }
-            let read = || {
-                if !entry.file_type().ok()?.is_file() {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                fs::File::open(&path)
-                    .ok()?
-                    .take(65537)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                if bytes.len() > 65536 {
-                    return None;
-                }
-                let v = serde_json::from_slice(&bytes).ok()?;
-                let e = Event::parse(repo, machine, &v)?;
-                (path.file_stem()?.to_str()? == e.id).then_some(e)
-            };
-            match read() {
-                Some(e) => self.events.push(e),
-                None => missed += 1,
-            }
+        let Some(root) = path("TOIMIJA_STATE_DIR")
+            .or_else(|| path("XDG_STATE_HOME").map(|p| p.join("toimija")))
+            .or_else(|| path("HOME").map(|p| p.join(".local/state/toimija")))
+        else {
+            return;
+        };
+        let dir = root.join(".toimija/work");
+        if [&root, &root.join(".toimija"), &dir]
+            .iter()
+            .any(|p| !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        {
+            return;
         }
-        if missed > 0 {
-            self.gap(repo, &format!("{missed} unreadable or invalid event(s)"));
+        let ids: BTreeSet<_> = self
+            .events
+            .iter()
+            .map(|e| &e.work)
+            .filter(|w| !w.is_empty())
+            .collect();
+        for id in ids {
+            let path = dir.join(id);
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 640) {
+                continue;
+            }
+            let mut title = String::new();
+            if fs::File::open(path)
+                .and_then(|f| f.take(641).read_to_string(&mut title))
+                .is_ok()
+                && !title.trim().is_empty()
+                && title.chars().count() <= 160
+                && !title
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                self.titles.insert(id.clone(), title);
+            }
         }
     }
 
@@ -186,6 +182,7 @@ impl Sources {
             }
         }
         snapshot.scan("Ohjaa home", &self.knowledge, true);
+        snapshot.load_titles();
         snapshot.events.sort_by(|a, b| {
             b.at.cmp(&a.at)
                 .then(a.repo.cmp(&b.repo))
@@ -231,6 +228,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
         operation TEXT, session TEXT, agent TEXT, commit_id TEXT, tree TEXT, run TEXT,
         topic TEXT, detail TEXT, PRIMARY KEY(repo,id)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS work_key (repo TEXT,id TEXT, work TEXT NOT NULL, PRIMARY KEY(repo,id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS by_time ON event(stamp DESC,repo,id);",
     )?;
     Ok(db)
@@ -241,7 +239,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
 pub fn sync(db: &mut Connection, snapshot: &mut Snapshot) -> Result<()> {
     let tx = db.transaction()?;
     let load = |db: &Connection| -> Result<Vec<Event>> {
-        let mut query = db.prepare("SELECT * FROM event ORDER BY stamp DESC,repo,id")?;
+        let mut query = db.prepare("SELECT event.*,coalesce(work_key.work,'') FROM event LEFT JOIN work_key USING(repo,id) ORDER BY stamp DESC,event.repo,event.id")?;
         let mut rows = query.query([])?;
         let mut events = vec![];
         while let Some(row) = rows.next()? {
@@ -261,6 +259,7 @@ pub fn sync(db: &mut Connection, snapshot: &mut Snapshot) -> Result<()> {
                 run: row.get(12)?,
                 topic: row.get(13)?,
                 detail: row.get(14)?,
+                work: row.get(15)?,
             });
         }
         Ok(events)
@@ -268,10 +267,15 @@ pub fn sync(db: &mut Connection, snapshot: &mut Snapshot) -> Result<()> {
     let mut history = load(&tx)?;
     if history != snapshot.events {
         tx.execute("DELETE FROM event", [])?;
+        tx.execute("DELETE FROM work_key", [])?;
         {
             let mut insert =
                 tx.prepare("INSERT INTO event VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+            let mut work = tx.prepare("INSERT INTO work_key VALUES (?,?,?)")?;
             for e in &snapshot.events {
+                if !e.work.is_empty() {
+                    work.execute(params![e.repo, e.id, e.work])?;
+                }
                 insert.execute(params![
                     e.repo,
                     e.id,
