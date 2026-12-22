@@ -142,6 +142,86 @@ fn trace_with_uncorrelated_operation_is_partial() {
     assert!(!snapshot.warnings(None).is_empty());
 }
 
+fn fixture_git(dir: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    // A hook can pass its repository and live index to the test process.
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command
+}
+
+#[test]
+fn commit_titles_come_from_the_named_checkout_and_never_enter_sqlite() {
+    let dir = std::env::temp_dir().join(format!(
+        "leon-git-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = fixture_git(&dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Name the change",
+        "-m",
+        "Private body",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let mut snapshot = store::Snapshot {
+        events: vec![Event {
+            repo: "demo".into(),
+            commit,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    snapshot.subjects =
+        crate::context::Subjects::read(&[("demo".into(), dir.clone())], &snapshot.events);
+    let mut db = store::open(&dir).unwrap();
+    store::sync(&mut db, &mut snapshot).unwrap();
+    let event = &snapshot.events[0];
+    assert_eq!(snapshot.subjects.get(event), Some("Name the change"));
+    assert_eq!(
+        snapshot.subjects.get(&Event {
+            repo: "other".into(),
+            ..event.clone()
+        }),
+        None
+    );
+    drop(db);
+    let subject = b"Name the change";
+    assert!(
+        !fs::read(dir.join("events.sqlite3"))
+            .unwrap()
+            .windows(subject.len())
+            .any(|p| p == subject)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
     let dir = std::env::temp_dir().join(format!(
@@ -151,8 +231,7 @@ fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
     ));
     fs::create_dir(&dir).unwrap();
     assert!(
-        std::process::Command::new("git")
-            .current_dir(&dir)
+        fixture_git(&dir)
             .args(["init", "-q"])
             .status()
             .unwrap()
@@ -162,8 +241,7 @@ fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
     fs::create_dir_all(&events).unwrap();
     let mut db = store::open(&dir).unwrap();
     assert!(
-        std::process::Command::new("git")
-            .current_dir(&dir)
+        fixture_git(&dir)
             .args(["worktree", "add", "--orphan", "-b", "other", "-q", "linked"])
             .status()
             .unwrap()

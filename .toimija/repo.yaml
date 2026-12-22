@@ -17,5 +17,5 @@ validation:
   strict:
     - sykli run
 boundaries:
-  - Local event files only. No conversation or decision text.
+  - Local events only in SQLite. Git titles and current Ohjaa knowledge are display only. No conversations.
   - A recorded occurrence does not establish proof or authority.

@@ -1,3 +1,5 @@
+mod reading;
+use crate::context::{Library, Report, Subjects};
 use crate::event::{Event, Link, link};
 use crate::store::{self, Snapshot, Sources};
 use gpui::{prelude::*, *};
@@ -47,6 +49,7 @@ enum Tab {
     Work,
     Signals,
     Knowledge,
+    Library,
 }
 impl Tab {
     fn shows(self, e: &Event) -> bool {
@@ -55,11 +58,14 @@ impl Tab {
             Self::Signals => e.problem(),
             Self::Work => !e.operation.is_empty(),
             Self::Knowledge => e.source == "ohjaa",
+            Self::Library => false,
         }
     }
 }
 
 struct Leon<F = FocusHandle> {
+    library: Library,
+    map: bool,
     data: Snapshot,
     selected: Option<usize>,
     repo: Option<String>,
@@ -77,9 +83,37 @@ struct Leon<F = FocusHandle> {
 }
 
 impl<F> Leon<F> {
+    fn switch(&mut self, tab: Tab) {
+        if tab == Tab::Library {
+            let checkout = self
+                .selected
+                .map(|i| &self.data.events[i].repo)
+                .or(self.repo.as_ref());
+            if !matches!(self.tab, Tab::Library | Tab::Knowledge)
+                && let Some(i) = self
+                    .library
+                    .checkouts
+                    .iter()
+                    .position(|(name, _)| Some(name) == checkout)
+            {
+                self.library.index = i;
+            }
+            self.library.invalidate();
+        }
+        if matches!(tab, Tab::Library | Tab::Knowledge)
+            || matches!(self.tab, Tab::Library | Tab::Knowledge)
+        {
+            self.searching = false;
+            self.query.clear();
+        }
+        self.tab = tab;
+        self.reset_filter();
+    }
+
     // Missing relationships affect connection counts, not the number of records read.
     fn partial_list(&self) -> bool {
         match &self.repo {
+            _ if self.tab == Tab::Knowledge => self.data.incomplete.contains("Ohjaa home"),
             Some(repo) => self.data.incomplete.contains(repo),
             None => !self.data.incomplete.is_empty(),
         }
@@ -97,7 +131,11 @@ impl<F> Leon<F> {
         if self.partial_links() {
             return "CONNECTIONS  /  TOTAL UNKNOWN".into();
         }
-        format!("{n} CONNECTIONS")
+        if n == 1 {
+            "1 CONNECTION".into()
+        } else {
+            format!("{n} CONNECTIONS")
+        }
     }
 
     fn visible(&self) -> Vec<usize> {
@@ -108,8 +146,15 @@ impl<F> Leon<F> {
             .filter_map(|(i, e)| {
                 (self.cutoff.is_none_or(|t| e.at <= t)
                     && self.tab.shows(e)
-                    && self.repo.as_ref().is_none_or(|r| *r == e.repo)
-                    && (self.query.is_empty() || e.matches(&self.query)))
+                    && (self.tab == Tab::Knowledge
+                        || self.repo.as_ref().is_none_or(|r| *r == e.repo))
+                    && (self.query.is_empty()
+                        || e.matches(&self.query)
+                        || self
+                            .data
+                            .subjects
+                            .get(e)
+                            .is_some_and(|s| s.to_lowercase().contains(&self.query))))
                 .then_some(i)
             })
             .collect()
@@ -127,6 +172,33 @@ impl<F> Leon<F> {
             .collect();
         edges.sort_by_key(|(_, l)| matches!(l, Link::Shared(_)));
         edges
+    }
+
+    // Summarize the nearest check/review on the same files, never just a
+    // common agent or work ID. Use the already time-bounded neighborhood.
+    fn related_outcome(&self, index: usize, edges: &[(usize, Link)]) -> Option<String> {
+        let event = &self.data.events[index];
+        let counterpart = match event.kind.as_str() {
+            "check.finished" => "review.verdict",
+            "review.verdict" => "check.finished",
+            _ => return None,
+        };
+        let other = edges
+            .iter()
+            .map(|(i, _)| &self.data.events[*i])
+            .filter(|e| e.kind == counterpart && !e.tree.is_empty() && e.tree == event.tree)
+            .min_by_key(|e| (e.at - event.at).abs())?;
+        let when = match other.at.cmp(&event.at) {
+            std::cmp::Ordering::Less => "Earlier",
+            std::cmp::Ordering::Equal => "At the same time",
+            std::cmp::Ordering::Greater => "Later",
+        };
+        let revision = if !event.commit.is_empty() && event.commit == other.commit {
+            "the same commit"
+        } else {
+            "the same file snapshot"
+        };
+        Some(format!("{when} on {revision}: {}.", other.headline()))
     }
 
     fn select(&mut self, index: Option<usize>) {
@@ -180,7 +252,9 @@ impl<F> Leon<F> {
         self.scroll.scroll_to_item(next);
     }
     fn follow(&mut self, index: usize) {
-        self.tab = Tab::All;
+        if self.tab != Tab::Knowledge {
+            self.tab = Tab::All;
+        }
         self.query.clear();
         self.searching = false;
         self.select(Some(index));
@@ -218,7 +292,7 @@ impl Leon {
             self.show_gaps = false;
             self.query.clear();
             self.reset_filter();
-        } else if k.key == "up" || k.key == "down" {
+        } else if self.tab != Tab::Library && (k.key == "up" || k.key == "down") {
             self.step(if k.key == "up" { -1 } else { 1 });
         } else if self.searching {
             match k.key.as_str() {
@@ -242,16 +316,15 @@ impl Leon {
                 "=" | "+" => self.zoom(1.15),
                 "-" => self.zoom(0.87),
                 "0" => self.select(self.selected),
-                "left" => self.history(true),
-                "right" => self.history(false),
+                "left" if self.tab != Tab::Library => self.history(true),
+                "right" if self.tab != Tab::Library => self.history(false),
                 "1" | "2" | "3" | "4" => {
-                    self.tab = match k.key.as_str() {
+                    self.switch(match k.key.as_str() {
                         "1" => Tab::All,
                         "2" => Tab::Work,
                         "3" => Tab::Signals,
-                        _ => Tab::Knowledge,
-                    };
-                    self.reset_filter();
+                        _ => Tab::Library,
+                    });
                 }
                 _ => return,
             }
@@ -311,15 +384,22 @@ impl Leon {
             ("all", "01  TIMELINE", Tab::All),
             ("work", "02  WORK", Tab::Work),
             ("alerts", "03  SIGNALS", Tab::Signals),
-            ("know", "04  KNOWLEDGE", Tab::Knowledge),
+            ("know", "04  KNOWLEDGE", Tab::Library),
         ] {
-            head = head.child(button(id, name, self.tab == tab, cx, move |s| {
-                s.tab = tab;
-                s.reset_filter();
-            }));
+            head = head.child(button(
+                id,
+                name,
+                self.tab == tab || (tab == Tab::Library && self.tab == Tab::Knowledge),
+                cx,
+                move |s| {
+                    s.switch(tab);
+                },
+            ));
         }
         head = head.child(div().flex_1());
-        if partial {
+        if self.tab == Tab::Library {
+            head = head.child(label("OHJAA  /  CURRENT", MUTED));
+        } else if partial {
             head = head.child(button("gaps", badge, self.show_gaps, cx, |s| {
                 s.show_gaps = !s.show_gaps
             }));
@@ -373,7 +453,17 @@ impl Leon {
                             .child(title(e.name()))
                             .child(label(e.status.to_uppercase(), tone(e))),
                     )
-                    .child(label(e.summary(), MUTED).truncate())
+                    .child(
+                        label(
+                            self.data
+                                .subjects
+                                .get(e)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| e.summary()),
+                            MUTED,
+                        )
+                        .truncate(),
+                    )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.select(Some(i));
                         s.searching = false;
@@ -522,13 +612,18 @@ impl Leon {
         let Some(i) = self.selected else {
             let message = match self.tab {
                 Tab::Work => "No events with recorded work IDs.",
-                Tab::Knowledge => "No retained proposals or acceptances.",
+                Tab::Knowledge | Tab::Library => {
+                    "No matching proposals or acceptances in this history. Current shows the knowledge that applies now."
+                }
                 Tab::Signals => "No matching failures or review concerns in retained events.",
                 Tab::All => "No events here. Select another repository or clear search with Esc.",
             };
             return area.child(div().p_6().text_color(rgb(PAPER)).child(message));
         };
         let neighbors = self.neighbors(i);
+        if !self.map {
+            return area.child(self.story(i, neighbors, cx));
+        }
         let z = self.zoom;
         let x = w * 0.5 + f32::from(self.pan.x);
         let y = h * 0.5 + f32::from(self.pan.y);
@@ -615,7 +710,14 @@ impl Leon {
                             })))
                             .child(title(e.name()).text_size(px(16. * z))),
                     )
-                    .child(text(e.summary(), RULE))
+                    .child(text(
+                        self.data
+                            .subjects
+                            .get(e)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| e.summary()),
+                        RULE,
+                    ))
                     .child(text(
                         format!(
                             "● {}   {}",
@@ -674,6 +776,18 @@ impl Leon {
 
 impl Render for Leon {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = col()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .bg(rgb(PAPER))
+            .font_family("Geist")
+            .text_color(rgb(INK))
+            .text_size(px(13.))
+            .child(self.top(cx));
+        if self.tab == Tab::Library {
+            return page.child(self.knowledge(cx));
+        }
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width) - 558.;
         let height = f32::from(viewport.height) - 202.;
@@ -703,22 +817,43 @@ impl Render for Leon {
                 },
             ));
         }
-        let tools = row()
+        if self.tab == Tab::Knowledge {
+            filter = self
+                .knowledge_tabs(cx)
+                .child(label("OHJAA HOME  /  RETAINED EVENTS", MUTED));
+        }
+        let mut tools = row()
             .h(px(46.))
             .flex_none()
             .px_3()
             .gap_1()
-            .child(label("02  /  CONNECTIONS", INK))
-            .child(div().flex_1())
-            .child(button("minus", "−", false, cx, |s| s.zoom(0.85)))
             .child(button(
-                "reset",
-                format!("{:.0}%", self.zoom * 100.),
-                false,
+                "story",
+                "02  /  WHAT HAPPENED",
+                !self.map,
                 cx,
-                |s| s.select(s.selected),
+                |s| {
+                    s.map = false;
+                    s.show_gaps = false;
+                },
             ))
-            .child(button("plus", "+", false, cx, |s| s.zoom(1.15)));
+            .child(button("map", "MAP", self.map, cx, |s| {
+                s.map = true;
+                s.show_gaps = false;
+            }))
+            .child(div().flex_1());
+        if self.map {
+            tools = tools
+                .child(button("minus", "−", false, cx, |s| s.zoom(0.85)))
+                .child(button(
+                    "reset",
+                    format!("{:.0}%", self.zoom * 100.),
+                    false,
+                    cx,
+                    |s| s.select(s.selected),
+                ))
+                .child(button("plus", "+", false, cx, |s| s.zoom(1.15)));
+        }
         let graph = col()
             .flex_1()
             .min_w_0()
@@ -751,22 +886,17 @@ impl Render for Leon {
                 s.reset_filter();
             }))
             .child(div().flex_1())
-            .child(label("━━  RECORDED PARENT", RUST))
-            .child(label("┄┄  SHARED ID", MUTED))
+            .child(label(
+                if self.map {
+                    "━━  RECORDED PARENT     ┄┄  SHARED ID"
+                } else {
+                    "SELECT A RELATED EVENT TO FOLLOW IT"
+                },
+                MUTED,
+            ))
             .child(div().flex_1())
             .child(label("↑ ↓  STEP    0  CENTER    ESC  CLEAR", MUTED));
-        col()
-            .size_full()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .bg(rgb(PAPER))
-            .font_family("Geist")
-            .text_color(rgb(INK))
-            .text_size(px(13.))
-            .child(self.top(cx))
-            .child(filter)
-            .child(body)
-            .child(foot)
+        page.child(filter).child(body).child(foot)
     }
 }
 
@@ -790,6 +920,11 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
                     let mut view = Leon {
+                        library: Library {
+                            checkouts: sources.checkouts(),
+                            ..Default::default()
+                        },
+                        map: false,
                         warnings: data.warnings(None),
                         data,
                         selected: None,
@@ -811,8 +946,8 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     view.select(initial);
                     cx.spawn(async move |weak, cx| {
                         let mut sources = sources;
+                        let mut previous: Option<Snapshot> = None;
                         loop {
-                            Timer::after(Duration::from_secs(2)).await;
                             let result = cx
                                 .background_executor()
                                 .spawn(async move {
@@ -820,6 +955,10 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                                     if let Err(e) = store::sync(&mut db, &mut fresh) {
                                         fresh.gaps.push(format!("Index unavailable: {e}"));
                                     }
+                                    fresh.subjects = match previous {
+                                        Some(last) if last.events == fresh.events => last.subjects,
+                                        _ => Subjects::read(&sources.checkouts(), &fresh.events),
+                                    };
                                     (sources, db, fresh)
                                 })
                                 .await;
@@ -827,7 +966,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                             if weak
                                 .update(cx, |v: &mut Leon, cx| {
                                     if v.data != result.2 {
-                                        v.refresh(result.2);
+                                        v.refresh(result.2.clone());
                                         cx.notify();
                                     }
                                 })
@@ -835,6 +974,8 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                             {
                                 break;
                             }
+                            previous = Some(result.2);
+                            Timer::after(Duration::from_secs(2)).await;
                         }
                     })
                     .detach();
@@ -852,6 +993,8 @@ mod tests {
     use super::{Event, Leon, Link, Point, ScrollHandle, Snapshot, Tab};
     fn view() -> Leon<()> {
         Leon {
+            library: Default::default(),
+            map: false,
             data: Snapshot {
                 events: crate::tests::chain(),
                 ..Default::default()
@@ -870,6 +1013,50 @@ mod tests {
             focus: (),
             scroll: ScrollHandle::new(),
         }
+    }
+
+    #[test]
+    fn summary_does_not_infer_review_from_session_or_future_event() {
+        let mut v = view();
+        let mut review = v.data.events[1].clone();
+        review.kind = "review.verdict".into();
+        review.status = "look".into();
+        review.id = "review-1".into();
+        review.at += chrono::Duration::seconds(1);
+        review.parent.clear();
+        v.data.events.insert(0, review);
+        let summary = |v: &Leon<()>| v.related_outcome(2, &v.neighbors(2));
+        assert!(
+            summary(&v)
+                .unwrap()
+                .contains("Later on the same file snapshot")
+        );
+        v.cutoff = Some(v.data.events[2].at);
+        assert!(summary(&v).is_none());
+        v.cutoff = None;
+        v.data.events[0].tree = "e".repeat(40);
+        assert!(summary(&v).is_none());
+    }
+
+    #[test]
+    fn knowledge_opens_on_selected_checkout_and_history_remains_machine_wide() {
+        let mut v = view();
+        v.library.checkouts = vec![
+            ("beta".into(), "beta".into()),
+            ("alpha".into(), "alpha".into()),
+        ];
+        v.switch(Tab::Library);
+        assert_eq!(v.library.index, 1);
+        v.repo = Some("beta".into());
+        v.data.events.push(Event {
+            repo: "Ohjaa home".into(),
+            source: "ohjaa".into(),
+            ..Default::default()
+        });
+        v.switch(Tab::Knowledge);
+        assert_eq!(v.visible(), vec![3]);
+        v.switch(Tab::Library);
+        assert_eq!(v.library.index, 1);
     }
 
     #[test]

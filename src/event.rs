@@ -196,6 +196,64 @@ impl Event {
         }
     }
 
+    pub fn headline(&self) -> String {
+        let agent = if self.agent.is_empty() {
+            "An agent"
+        } else {
+            &self.agent
+        };
+        match self.kind.as_str() {
+            "work.started" => format!("{agent} started a session"),
+            "session.traced" => format!("Vessa linked a {agent} session to this commit"),
+            "land.merged" => format!("Pull request {} merged", self.detail),
+            "knowledge.proposed" => "New knowledge proposed".into(),
+            "knowledge.accepted" => "Knowledge accepted".into(),
+            _ => match self.status.as_str() {
+                "fine" => "Review found no concerns",
+                "look" => "Review flagged something to check",
+                "blocking" => "Review found a blocking issue",
+                "cached" => "Sykli reused a previous check result",
+                "partial" => "Checks were incomplete",
+                "errored" => "Sykli could not finish the checks",
+                "blocked" => "Checks were blocked",
+                "failed" => "Checks failed",
+                "passed" => "Checks passed",
+                _ => self.name(),
+            }
+            .into(),
+        }
+    }
+
+    pub fn explanation(&self) -> &'static str {
+        match self.status.as_str() {
+            "started" => "Toimija recorded the start, not whether the agent is still running.",
+            "traced" => "Vessa recorded a session reference, not what the agent said.",
+            "look" => {
+                "This was nonblocking. Open the Sykli review for this commit to see what the reviewer flagged."
+            }
+            "blocking" => {
+                "The reviewer reported a blocker. Check the Sykli review for this commit before landing."
+            }
+            "fine" => "Sykli recorded a clean review. This does not say whether the change merged.",
+            "passed" if self.commit.is_empty() => {
+                "Sykli checked the files in this snapshot. The check did not name a commit."
+            }
+            "passed" => "Sykli recorded a pass for this revision, not necessarily the latest one.",
+            "cached" => "The inputs matched a previous run. This was not a fresh execution.",
+            "failed" | "errored" | "blocked" | "partial" => {
+                "Inspect the Sykli run for this snapshot. The event does not include task logs."
+            }
+            "merged" => "Sykli recorded a merge into the named target branch.",
+            "proposed" => {
+                "A proposal alone does not mean someone accepted it. See Current for what applies now."
+            }
+            "accepted" => {
+                "This was accepted at the recorded time. See Current for what still applies."
+            }
+            _ => "",
+        }
+    }
+
     pub fn problem(&self) -> bool {
         matches!(
             self.status.as_str(),
@@ -245,6 +303,18 @@ pub enum Link {
 }
 
 impl Link {
+    pub fn reason(self, e: &Event) -> String {
+        match self {
+            Self::Parent => "Named as the parent by the selected event".into(),
+            Self::Child => "Names the selected event as its parent".into(),
+            Self::Shared("SAME COMMIT") => format!("Same commit · {}", short(&e.commit)),
+            Self::Shared("SAME TREE") => format!("Same file snapshot · {}", short(&e.tree)),
+            Self::Shared("SAME WORK") => format!("Same work ID · {}", e.operation),
+            Self::Shared("SAME TOPIC") => format!("Same Ohjaa topic · {}", e.topic),
+            Self::Shared(_) => format!("Same agent session · {}", e.session),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Parent => "PARENT",

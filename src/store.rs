@@ -12,6 +12,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub events: Vec<Event>,
+    // Display only; never part of sync or the on-disk schema.
+    pub subjects: crate::context::Subjects,
     pub repos: Vec<String>,
     pub gaps: Vec<String>,
     pub incomplete: BTreeSet<String>,
@@ -119,7 +121,7 @@ impl Snapshot {
 }
 
 pub struct Sources {
-    clones: Vec<(String, PathBuf)>,
+    clones: Vec<(String, PathBuf, PathBuf)>,
     missing: Vec<String>,
     knowledge: PathBuf,
 }
@@ -150,10 +152,17 @@ impl Sources {
                 continue;
             };
             if roots.insert(common.clone()) {
-                sources.clones.push((repo, common));
+                sources.clones.push((repo, common, path));
             }
         }
         sources
+    }
+
+    pub fn checkouts(&self) -> Vec<(String, PathBuf)> {
+        self.clones
+            .iter()
+            .map(|(name, _, path)| (name.clone(), path.clone()))
+            .collect()
     }
 
     pub fn read(&self) -> Snapshot {
@@ -161,7 +170,7 @@ impl Sources {
         for name in &self.missing {
             snapshot.gap(name, "Not a readable Git checkout; reopen after fixing");
         }
-        for (name, root) in &self.clones {
+        for (name, root, _) in &self.clones {
             if fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
                 snapshot.scan(name, root, false);
             } else {

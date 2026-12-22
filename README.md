@@ -16,23 +16,33 @@ cargo run --locked -- --check ../toimija ../sykli ../vessa ../ohjaa
 Give Git checkout paths. Worktrees of one clone count once. With no arguments
 Leon uses the JSON array of absolute paths in
 `~/Library/Application Support/Leon/checkouts.json` if present, otherwise the
-current directory. Restart to change roots. The four tools are not invoked.
+current directory. Restart to change roots. The window can use Ohjaa for
+current knowledge. `--check` reads only event stores, as before.
 An installed Leon.app opens the same view from Finder.
 
 ## Read the work
 
 The left column follows retained events, newest first. **Work** shows events
 with an operation ID, **Signals** shows recorded failures, partial checks and
-reviews worth a look, and **Knowledge** shows machine-wide proposals and
-acceptances. These are historical observations, not live process liveness,
+reviews worth a look. These are historical observations, not live process liveness,
 outstanding approvals or the current verdict on a branch.
 
-Select an event. Click another node or an inspector link to follow it.
+**What happened** explains the selected outcome and lists related records
+in time order with the reason for each link. Click one to follow it, or
+choose **Map** to see the diagram. Local Git commit subjects (up to 240
+characters) are searchable. A matched file snapshot is not a commit claim.
 Solid links show a recorded parent or child. Dashed links show only a shared
 commit, tree, operation, session or knowledge topic within one store.
 A trace needs a unique run, its named check, and that check's work start.
 The history cursor hides later events; it cannot recover evicted records.
 Missing or ambiguous links leave the events visible with a coverage warning.
+
+**Knowledge → Current** runs `ohjaa list` in the selected checkout when
+opened or refreshed. It shows the first line of each current entry and
+any warnings, even if the machine has no historical knowledge events.
+This view is current regardless of the history cursor. **Event history**
+shows machine-wide proposal and acceptance events at that cursor. Install
+Ohjaa in `~/.cargo/bin` or on PATH for the current view.
 
 | Action | Control |
 |---|---|
@@ -55,7 +65,8 @@ with exit 4 on partial coverage, 1 on failure, 2 on usage errors, 0 otherwise.
 SQLite mirrors the selected stores in the private `events.sqlite3` in Leon's
 Application Support folder. This is a rebuildable index, not an archive.
 It contains local names and identifiers, not transcripts, decision bodies
-or raw payloads. Nothing is sent anywhere.
+or raw payloads. Git titles and Ohjaa list output stay in memory only.
+Nothing is sent anywhere.
 
 ## Build and verify
 
