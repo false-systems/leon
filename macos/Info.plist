@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key><string>Leon</string>
-  <key>CFBundleDisplayName</key><string>Leon</string>
+  <key>CFBundleDisplayName</key><string>trans LEON express</string>
   <key>CFBundleExecutable</key><string>leon</string>
   <key>CFBundleIdentifier</key><string>local.leon.desktop</string>
   <key>CFBundleIconFile</key><string>Leon.icns</string>

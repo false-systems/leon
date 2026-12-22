@@ -17,6 +17,7 @@ const OCHRE: u32 = 0xd4aa4e;
 const PATINA: u32 = 0x66766d;
 const RUST: u32 = 0x8b3b22;
 const SLEEVE: u32 = 0xf6f5f0;
+const APP_NAME: &str = "trans LEON express";
 
 fn row() -> Div {
     div().flex().flex_row().items_center()
@@ -458,7 +459,7 @@ fn masthead() -> Div {
         .pb_3()
         .flex_none()
         .child(band("FALSE SYSTEMS", 18., 2))
-        .child(band("TRANS–LEON EXPRESS", 29., 3))
+        .child(band(APP_NAME, 29., 3))
 }
 
 impl Leon {
@@ -488,11 +489,12 @@ impl Leon {
                 .child(div().size(px(14.)).rounded_full().bg(rgb(0xd64016)))
                 .child(
                     div()
-                        .mr_5()
-                        .text_size(px(34.))
+                        .mr_3()
+                        .font_family("Futura")
+                        .text_size(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(INK))
-                        .child("LEON"),
+                        .child(APP_NAME),
                 )
         };
         for (id, name, tab) in [
@@ -1043,7 +1045,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1120.), px(600.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Leon".into()),
+                    title: Some(APP_NAME.into()),
                     ..Default::default()
                 }),
                 ..Default::default()

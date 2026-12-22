@@ -114,8 +114,9 @@ fn poster() -> impl IntoElement {
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let at = |x: f32, y: f32| bounds.origin + point(px(x * width), px(y * height));
-            let r = height * 0.47;
-            let sun = at(0.69, 0.50);
+            // The landscape scales with the window; the sun stays circular.
+            let r = height * 0.45;
+            let sun = at(0.74, 0.47);
             window.paint_quad(
                 fill(
                     Bounds::new(sun - point(px(r), px(r)), size(px(r * 2.), px(r * 2.))),
@@ -134,17 +135,33 @@ fn poster() -> impl IntoElement {
                     window.paint_path(p, rgb(color));
                 }
             };
-            polygon(&[(0., 1.), (0.26, 0.16), (0.52, 1.)], BLUE);
-            polygon(&[(0.20, 1.), (0.43, 0.34), (0.66, 1.)], GOLD);
-            polygon(&[(0., 0.62), (1., 0.62), (1., 1.), (0., 1.)], STOCK);
-            for y in [0.62, 0.70, 0.78] {
+            polygon(&[(0., 0.64), (0.22, 0.06), (0.44, 0.64)], BLUE);
+            polygon(&[(0.22, 0.06), (0.44, 0.64), (0.29, 0.64)], 0x10327c);
+            polygon(&[(0.29, 0.64), (0.46, 0.20), (0.63, 0.64)], GOLD);
+            polygon(&[(0.46, 0.20), (0.63, 0.64), (0.53, 0.64)], 0xe57818);
+            polygon(&[(0., 0.64), (1., 0.64), (1., 1.), (0., 1.)], STOCK);
+            // Angular nose, windscreen and a row of windows above the rails.
+            polygon(&[(0.54, 0.64), (0.62, 0.46), (1., 0.46), (1., 0.64)], INK);
+            polygon(
+                &[(0.60, 0.55), (0.625, 0.49), (0.665, 0.49), (0.65, 0.55)],
+                STOCK,
+            );
+            for i in 0..12 {
+                let x = 0.68 + i as f32 * 0.026;
+                polygon(
+                    &[(x, 0.50), (x + 0.017, 0.50), (x + 0.017, 0.55), (x, 0.55)],
+                    STOCK,
+                );
+            }
+            polygon(&[(0.57, 0.59), (1., 0.59), (1., 0.615), (0.56, 0.615)], RED);
+            for y in [0.66, 0.75, 0.84] {
                 polygon(&[(0., y), (1., y), (1., y + 0.035), (0., y + 0.035)], INK);
             }
-            polygon(&[(0., 1.), (0.66, 0.60), (0.73, 0.60), (0.52, 1.)], STOCK);
-            for (x, color) in [(0.01, INK), (0.17, RED), (0.33, INK)] {
-                let end = 0.66 + x * 0.13;
+            polygon(&[(0., 1.), (0.53, 0.65), (0.62, 0.65), (0.54, 1.)], STOCK);
+            for (x, color) in [(0., INK), (0.17, RED), (0.34, INK)] {
+                let end = 0.53 + x * 0.17;
                 polygon(
-                    &[(x, 1.), (end, 0.62), (end + 0.016, 0.62), (x + 0.125, 1.)],
+                    &[(x, 1.), (end, 0.65), (end + 0.022, 0.65), (x + 0.14, 1.)],
                     color,
                 );
             }
@@ -156,31 +173,59 @@ fn poster() -> impl IntoElement {
 pub(super) fn header(cx: &mut Context<Leon>) -> Div {
     row()
         .mx_8()
-        .h(px(100.))
+        .h(px(134.))
         .flex_none()
-        .gap_5()
-        .child(
-            div()
-                .font_family("Futura")
-                .font_weight(FontWeight::BOLD)
-                .text_size(px(63.))
-                .child("LEON"),
-        )
+        .gap_6()
         .child(
             col()
-                .gap_1()
-                .child(label("T R A N S", INK))
-                .child(label("EXPRESS", INK)),
+                .flex_none()
+                .child(
+                    div()
+                        .font_family("Futura")
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(40.))
+                        .line_height(px(56.))
+                        .child(APP_NAME),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label("NOW  /  THIS MAC", MUTED))
+                        .child(button("history", "HISTORY  →", false, cx, |v| {
+                            v.switch(Tab::Briefing)
+                        })),
+                ),
         )
-        .child(div().flex_1().h(px(78.)).child(poster()))
-        .child(
-            col()
-                .items_end()
-                .child(label("NOW  /  THIS MAC", MUTED))
-                .child(button("history", "HISTORY  →", false, cx, |v| {
-                    v.switch(Tab::Briefing)
-                })),
-        )
+        .child(div().flex_1().h(px(112.)).child(poster()))
+}
+
+// The same cut-out marks the agent and the departure point, even in grayscale.
+fn mark(window: &mut Window, center: Point<Pixels>, line: usize, color: u32) {
+    let p = |x, y| center + point(px(x), px(y));
+    let mut shape = PathBuilder::fill();
+    let points = match line % 4 {
+        0 => &[(-10., -10.), (10., -10.), (10., 10.), (-10., 10.)][..],
+        1 => {
+            window.paint_quad(
+                fill(
+                    Bounds::new(p(-11., -11.), size(px(22.), px(22.))),
+                    rgb(color),
+                )
+                .corner_radii(px(11.)),
+            );
+            return;
+        }
+        2 => &[(0., -12.), (12., 10.), (-12., 10.)],
+        _ => &[(0., -12.), (12., 0.), (0., 12.), (-12., 0.)],
+    };
+    shape.move_to(p(points[0].0, points[0].1));
+    for &(x, y) in &points[1..] {
+        shape.line_to(p(x, y));
+    }
+    shape.close();
+    if let Ok(path) = shape.build() {
+        window.paint_path(path, rgb(color));
+    }
 }
 
 fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
@@ -208,6 +253,7 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
         stops.push((0.90, "No step yet", false, false));
     }
     let marks = stops.clone();
+    let number = w.line_no;
     let line = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -216,9 +262,9 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
             for (i, pair) in marks.windows(2).enumerate() {
                 let (a, b) = (pair[0], pair[1]);
                 let dashed = !a.2 || !b.2 || (i == 1 && omitted);
-                let mut path = PathBuilder::stroke(px(if dashed { 2. } else { 5. }));
+                let mut path = PathBuilder::stroke(px(if dashed { 3. } else { 7. }));
                 if dashed {
-                    path = path.dash_array(&[px(6.), px(6.)]);
+                    path = path.dash_array(&[px(11.), px(7.)]);
                 }
                 path.move_to(at(a.0));
                 path.line_to(at(b.0));
@@ -228,6 +274,10 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
             }
             for (i, &(x, _, known, problem)) in marks.iter().enumerate() {
                 let center = at(x);
+                if i == 0 {
+                    mark(window, center, number, color);
+                    continue;
+                }
                 let last = i + 1 == marks.len();
                 let c = if !known {
                     MUTED
@@ -249,14 +299,14 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
                     )
                 };
                 let r = if last && known {
-                    12.
+                    13.
                 } else if problem {
                     10.
                 } else {
-                    8.
+                    9.
                 };
                 disc(r, c);
-                disc(r - 3., STOCK);
+                disc(r - 4., STOCK);
                 if problem {
                     let mut cross = PathBuilder::stroke(px(2.5));
                     for dy in [4., -4.] {
@@ -269,8 +319,6 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
                     }
                 } else if known && last {
                     disc(6., c);
-                } else if known && i == 0 {
-                    disc(4., c);
                 }
             }
         },
@@ -322,6 +370,7 @@ pub(super) fn headings() -> Div {
 }
 
 pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
+    let number = w.line_no;
     let color = [BLUE, RED, TEAL, 0x844995][w.line_no % 4];
     let stops = steps(w, id, data);
     let latest = stops.last().copied();
@@ -377,7 +426,17 @@ pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
                         .child(
                             row()
                                 .gap_2()
-                                .child(div().w(px(10.)).h(px(22.)).bg(rgb(color)))
+                                .child(
+                                    div().size(px(26.)).flex_none().child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, _, window, _| {
+                                                mark(window, bounds.center(), number, color);
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
                                 .child(text(w.agent.clone()).font_weight(FontWeight::BOLD)),
                         )
                         .child(label(who, MUTED)),

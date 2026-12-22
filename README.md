@@ -1,4 +1,4 @@
-# Leon
+# trans LEON express
 
 A native macOS window onto work recorded by Toimija, Sykli, Vessa and Ohjaa.
 Leon reads local events, not conversations. No network, server or background
@@ -17,7 +17,8 @@ Give Git checkout paths. Worktrees of one clone count once. With no arguments
 Leon uses the JSON array of absolute paths in
 `~/Library/Application Support/Leon/checkouts.json` if present, otherwise the
 current directory. Restart to change roots. `--check` reads only event stores.
-An installed Leon.app opens the same view from Finder.
+The installed app displays **trans LEON express**. Its bundle remains
+`Leon.app` and it uses the same local settings and event index.
 
 ## Read the work
 
