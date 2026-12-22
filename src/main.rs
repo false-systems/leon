@@ -1,4 +1,5 @@
 mod event;
+mod fonts;
 mod store;
 #[cfg(test)]
 mod tests;

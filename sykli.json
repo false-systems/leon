@@ -18,10 +18,12 @@
         "macos/Leon.icns",
         "rust-toolchain.toml",
         "src/event.rs",
+        "src/fonts.rs",
         "src/main.rs",
         "src/store.rs",
         "src/tests.rs",
-        "src/ui.rs"
+        "src/ui.rs",
+        "tests/native_text.rs"
       ]
     },
     {
@@ -44,10 +46,12 @@
         "macos/Leon.icns",
         "rust-toolchain.toml",
         "src/event.rs",
+        "src/fonts.rs",
         "src/main.rs",
         "src/store.rs",
         "src/tests.rs",
-        "src/ui.rs"
+        "src/ui.rs",
+        "tests/native_text.rs"
       ]
     },
     {
@@ -70,10 +74,12 @@
         "macos/Leon.icns",
         "rust-toolchain.toml",
         "src/event.rs",
+        "src/fonts.rs",
         "src/main.rs",
         "src/store.rs",
         "src/tests.rs",
-        "src/ui.rs"
+        "src/ui.rs",
+        "tests/native_text.rs"
       ]
     },
     {
@@ -96,10 +102,12 @@
         "macos/Leon.icns",
         "rust-toolchain.toml",
         "src/event.rs",
+        "src/fonts.rs",
         "src/main.rs",
         "src/store.rs",
         "src/tests.rs",
-        "src/ui.rs"
+        "src/ui.rs",
+        "tests/native_text.rs"
       ]
     }
   ]

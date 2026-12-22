@@ -772,12 +772,7 @@ impl Render for Leon {
 
 pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
     Application::new().run(move |cx| {
-        cx.text_system()
-            .add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!("../fonts/Geist.ttf")),
-                std::borrow::Cow::Borrowed(include_bytes!("../fonts/GeistMono.ttf")),
-            ])
-            .expect("embedded Geist fonts");
+        crate::fonts::load(cx.text_system());
         let bounds = Bounds::centered(None, size(px(1360.), px(830.)), cx);
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.open_window(
