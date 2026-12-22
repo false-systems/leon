@@ -1,0 +1,869 @@
+use crate::event::{Event, Link, link};
+use crate::store::{self, Snapshot, Sources};
+use gpui::{prelude::*, *};
+use std::time::Duration;
+
+// False Systems: paper around the work, ink behind the diagram.
+const INK: u32 = 0x171715;
+const PAPER: u32 = 0xf1ebdc;
+const RULE: u32 = 0xb9b3a5;
+const MUTED: u32 = 0x57594f;
+const OXIDE: u32 = 0xc75b36;
+const OCHRE: u32 = 0xd4aa4e;
+const PATINA: u32 = 0x66766d;
+const RUST: u32 = 0x8b3b22;
+
+fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn label(text: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .font_family("Geist Mono")
+        .text_size(px(11.))
+        .text_color(rgb(color))
+        .child(text.into())
+}
+fn title(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+fn tone(e: &Event) -> u32 {
+    match e.status.as_str() {
+        "failed" | "blocked" | "blocking" | "errored" => 0x9b2c18,
+        "look" | "partial" | "proposed" => RUST,
+        "started" | "traced" => INK,
+        _ => 0x335743,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    All,
+    Work,
+    Signals,
+    Knowledge,
+}
+impl Tab {
+    fn shows(self, e: &Event) -> bool {
+        match self {
+            Self::All => true,
+            Self::Signals => e.problem(),
+            Self::Work => !e.operation.is_empty(),
+            Self::Knowledge => e.source == "ohjaa",
+        }
+    }
+}
+
+struct Leon<F = FocusHandle> {
+    data: Snapshot,
+    selected: Option<usize>,
+    repo: Option<String>,
+    tab: Tab,
+    query: String,
+    searching: bool,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    show_gaps: bool,
+    zoom: f32,
+    pan: Point<Pixels>,
+    drag: Option<Point<Pixels>>,
+    focus: F,
+    scroll: ScrollHandle,
+}
+
+impl<F> Leon<F> {
+    fn visible(&self) -> Vec<usize> {
+        self.data
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (self.cutoff.is_none_or(|t| e.at <= t)
+                    && self.tab.shows(e)
+                    && self.repo.as_ref().is_none_or(|r| *r == e.repo)
+                    && (self.query.is_empty() || e.matches(&self.query)))
+                .then_some(i)
+            })
+            .collect()
+    }
+    fn neighbors(&self, index: usize) -> Vec<(usize, Link)> {
+        let e = &self.data.events[index];
+        let complete = !self.data.incomplete.contains(&e.repo);
+        // Newest first: a later retry cannot change a historical parent.
+        let start = self
+            .cutoff
+            .map_or(0, |time| self.data.events.partition_point(|e| e.at > time));
+        let history = &self.data.events[start..];
+        let mut edges: Vec<_> = history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, other)| link(e, other, history, complete).map(|l| (start + i, l)))
+            .collect();
+        edges.sort_by_key(|(_, l)| matches!(l, Link::Shared(_)));
+        edges
+    }
+
+    fn select(&mut self, index: Option<usize>) {
+        self.selected = index;
+        self.pan = Point::default();
+        self.zoom = 1.;
+        self.drag = None;
+        self.show_gaps = false;
+    }
+    fn reset_filter(&mut self) {
+        self.scroll.set_offset(Point::default());
+        let visible = self.visible();
+        self.select(visible.first().copied());
+    }
+    fn refresh(&mut self, data: Snapshot) {
+        let keep = self.selected.and_then(|i| {
+            let old = &self.data.events[i];
+            data.events
+                .iter()
+                .position(|e| e.repo == old.repo && e.id == old.id)
+        });
+        self.data = data;
+        if self.data.gaps.is_empty() {
+            self.show_gaps = false;
+        }
+        if let Some(i) = keep.filter(|i| self.visible().contains(i)) {
+            self.selected = Some(i);
+        } else {
+            self.reset_filter();
+        }
+    }
+    fn step(&mut self, delta: isize) {
+        let visible = self.visible();
+        if visible.is_empty() {
+            return;
+        }
+        let pos = visible
+            .iter()
+            .position(|i| Some(*i) == self.selected)
+            .unwrap_or(0);
+        let next = pos.saturating_add_signed(delta).min(visible.len() - 1);
+        self.select(Some(visible[next]));
+        self.scroll.scroll_to_item(next);
+    }
+    fn follow(&mut self, index: usize) {
+        self.tab = Tab::All;
+        self.query.clear();
+        self.searching = false;
+        self.select(Some(index));
+        if let Some(pos) = self.visible().iter().position(|i| *i == index) {
+            self.scroll.scroll_to_item(pos);
+        }
+    }
+    fn zoom(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(0.55, 1.8);
+    }
+    fn history(&mut self, back: bool) {
+        let times = self.data.events.iter().map(|e| e.at);
+        self.cutoff = match (self.cutoff, back) {
+            (None, true) => self.selected.map(|i| self.data.events[i].at),
+            (Some(now), true) => times.filter(|t| *t < now).max().or(Some(now)),
+            (Some(now), false) => times.filter(|t| *t > now).min(),
+            _ => None,
+        };
+        self.reset_filter();
+    }
+}
+
+impl Leon {
+    fn key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        if k.modifiers.platform && k.key == "q" {
+            cx.quit();
+            return;
+        }
+        if k.modifiers.platform && k.key == "k" || !self.searching && k.key == "/" {
+            self.searching = true;
+        } else if k.key == "escape" {
+            self.searching = false;
+            self.show_gaps = false;
+            self.query.clear();
+            self.reset_filter();
+        } else if k.key == "up" || k.key == "down" {
+            self.step(if k.key == "up" { -1 } else { 1 });
+        } else if self.searching {
+            match k.key.as_str() {
+                "enter" => self.searching = false,
+                "backspace" => {
+                    self.query.pop();
+                    self.reset_filter();
+                }
+                _ if !k.modifiers.platform && !k.modifiers.control => {
+                    if let Some(c) = &k.key_char
+                        && self.query.len() < 128
+                    {
+                        self.query.push_str(&c.to_lowercase());
+                        self.reset_filter();
+                    }
+                }
+                _ => (),
+            }
+        } else {
+            match k.key.as_str() {
+                "=" | "+" => self.zoom(1.15),
+                "-" => self.zoom(0.87),
+                "0" => self.select(self.selected),
+                "left" => self.history(true),
+                "right" => self.history(false),
+                "1" | "2" | "3" | "4" => {
+                    self.tab = match k.key.as_str() {
+                        "1" => Tab::All,
+                        "2" => Tab::Work,
+                        "3" => Tab::Signals,
+                        _ => Tab::Knowledge,
+                    };
+                    self.reset_filter();
+                }
+                _ => return,
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn button(
+    id: impl Into<ElementId>,
+    caption: impl Into<SharedString>,
+    active: bool,
+    cx: &mut Context<Leon>,
+    action: impl Fn(&mut Leon) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(32.))
+        .px_3()
+        .flex_none()
+        .cursor_pointer()
+        .border_b_2()
+        .border_color(rgb(if active { OXIDE } else { PAPER }))
+        .hover(|s| s.bg(rgb(0xe4ddca)).border_color(rgb(INK)))
+        .child(label(caption, if active { RUST } else { INK }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            action(this);
+            cx.notify();
+        }))
+}
+
+impl Leon {
+    fn top(&self, cx: &mut Context<Self>) -> Div {
+        let partial = !self.data.gaps.is_empty();
+        let badge = if partial {
+            format!("! PARTIAL / {}", self.data.gaps.len())
+        } else {
+            "LOCAL".into()
+        };
+        let mut head = row()
+            .h(px(64.))
+            .px_4()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(INK))
+            .flex_none()
+            .child(div().size(px(13.)).rounded_full().bg(rgb(OXIDE)))
+            .child(
+                div()
+                    .mr_5()
+                    .text_size(px(34.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK))
+                    .child("Leon"),
+            );
+        for (id, name, tab) in [
+            ("all", "01  TIMELINE", Tab::All),
+            ("work", "02  WORK", Tab::Work),
+            ("alerts", "03  SIGNALS", Tab::Signals),
+            ("know", "04  KNOWLEDGE", Tab::Knowledge),
+        ] {
+            head = head.child(button(id, name, self.tab == tab, cx, move |s| {
+                s.tab = tab;
+                s.reset_filter();
+            }));
+        }
+        head = head.child(div().flex_1());
+        if partial {
+            head = head.child(button("gaps", badge, self.show_gaps, cx, |s| {
+                s.show_gaps = !s.show_gaps
+            }));
+        } else {
+            head = head.child(label("●  LOCAL", MUTED));
+        }
+        head.child(div().ml_3())
+            .child(button("search", "⌘ K   FIND", self.searching, cx, |s| {
+                s.searching = !s.searching
+            }))
+    }
+
+    fn list(&self, cx: &mut Context<Self>) -> Div {
+        let visible = self.visible();
+        let mut list = col()
+            .id("timeline")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0();
+        for &i in &visible {
+            let e = &self.data.events[i];
+            let selected = self.selected == Some(i);
+            list = list.child(
+                col()
+                    .id(("item", i))
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .flex_none()
+                    .cursor_pointer()
+                    .border_l_2()
+                    .border_color(rgb(if selected { OXIDE } else { PAPER }))
+                    .bg(rgb(if selected { 0xe7d8bb } else { PAPER }))
+                    .hover(|s| s.bg(rgb(0xe4ddca)))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                label(e.repo.clone(), if selected { RUST } else { MUTED })
+                                    .truncate(),
+                            )
+                            .child(
+                                label(e.at.format("%d %b  %H:%M:%S").to_string(), MUTED)
+                                    .flex_none(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(title(e.name()))
+                            .child(label(e.status.to_uppercase(), tone(e))),
+                    )
+                    .child(label(e.summary(), MUTED).truncate())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.select(Some(i));
+                        s.searching = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .p_4()
+                    .child("No matching events")
+                    .text_color(rgb(MUTED)),
+            );
+        }
+        let query = if self.searching {
+            format!("{}▏", self.query)
+        } else if !self.query.is_empty() {
+            self.query.clone()
+        } else {
+            format!(
+                "01  /  {}{} EVENTS   ·   UTC",
+                if self.data.gaps.is_empty() {
+                    ""
+                } else {
+                    "≥ "
+                },
+                visible.len()
+            )
+        };
+        col()
+            .w(px(286.))
+            .h_full()
+            .bg(rgb(PAPER))
+            .border_r_1()
+            .border_color(rgb(RULE))
+            .child(
+                row()
+                    .px_3()
+                    .h(px(42.))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(RULE))
+                    .child(label(query, if self.searching { RUST } else { MUTED }).truncate()),
+            )
+            .child(list)
+    }
+
+    fn inspector(&self, cx: &mut Context<Self>) -> Div {
+        let mut panel = col()
+            .w(px(272.))
+            .h_full()
+            .bg(rgb(PAPER))
+            .border_l_1()
+            .border_color(rgb(RULE));
+        panel = panel.child(
+            row()
+                .h(px(42.))
+                .px_3()
+                .flex_none()
+                .border_b_1()
+                .border_color(rgb(RULE))
+                .child(label("03  /  THE RECORD", MUTED)),
+        );
+        let Some(i) = self.selected else { return panel };
+        let e = &self.data.events[i];
+        let mut info = col()
+            .id("inspect")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(23.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(tone(e)))
+                    .child(e.status.to_uppercase()),
+            )
+            .child(title(e.kind.clone()))
+            .child(label(
+                e.at.format("%Y-%m-%d  %H:%M:%S UTC").to_string(),
+                MUTED,
+            ));
+        for (name, value) in [
+            ("CHECKOUT", &e.repo),
+            ("SOURCE", &e.source),
+            ("DETAIL", &e.detail),
+            ("AGENT", &e.agent),
+            ("OPERATION", &e.operation),
+            ("SESSION", &e.session),
+            ("COMMIT", &e.commit),
+            ("TREE", &e.tree),
+            ("RUN", &e.run),
+            ("EVENT ID", &e.id),
+            ("PARENT ID", &e.parent),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            let mut field = col().gap_1().child(label(name, MUTED));
+            let chars: Vec<_> = value.chars().collect();
+            for chunk in chars.chunks(31) {
+                field = field.child(label(chunk.iter().collect::<String>(), INK));
+            }
+            info = info.child(field.flex_none());
+        }
+        let edges = self.neighbors(i);
+        info = info.child(label(format!("{} CONNECTIONS", edges.len()), RUST));
+        for (j, l) in edges {
+            let other = &self.data.events[j];
+            info = info.child(button(
+                ("inspect-link", j),
+                format!("{}  /  {}", l.label(), other.status),
+                false,
+                cx,
+                move |s| s.follow(j),
+            ));
+        }
+        panel.child(info)
+    }
+
+    fn graph(&self, w: f32, h: f32, cx: &mut Context<Self>) -> Div {
+        let mut area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(INK))
+            .text_color(rgb(PAPER));
+        if self.show_gaps {
+            return area.child(
+                col()
+                    .id("coverage")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .gap_3()
+                    .child(title("Source warnings"))
+                    .children(self.data.gaps.iter().map(|g| label(g.clone(), OCHRE))),
+            );
+        }
+        let Some(i) = self.selected else {
+            let message = match self.tab {
+                Tab::Work => "No events with recorded work IDs.",
+                Tab::Knowledge => "No retained proposals or acceptances.",
+                Tab::Signals => "No matching failures or review concerns in retained events.",
+                Tab::All => "No events here. Select another repository or clear search with Esc.",
+            };
+            return area.child(div().p_6().text_color(rgb(PAPER)).child(message));
+        };
+        let neighbors = self.neighbors(i);
+        let z = self.zoom;
+        let x = w * 0.5 + f32::from(self.pan.x);
+        let y = h * 0.5 + f32::from(self.pan.y);
+        let wide = if neighbors.is_empty() {
+            0.
+        } else {
+            (w * 0.245).clamp(128., 188.) * z
+        };
+        let nw = 212. * z;
+        let nh = 106. * z;
+        let mut nodes = vec![(i, x - wide, y, "SELECTED")];
+        let mut lines = vec![];
+        for (n, &(j, l)) in neighbors.iter().enumerate() {
+            let ty = y + (n as f32 - (neighbors.len() - 1) as f32 * 0.5) * 134. * z;
+            nodes.push((j, x + wide, ty, l.label()));
+            lines.push((ty, matches!(l, Link::Shared(_))));
+        }
+        area = area.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+                    for col in 0..(w / 28.) as i32 + 1 {
+                        for r in 0..(h / 28.) as i32 + 1 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    at(28. * col as f32, 28. * r as f32),
+                                    size(px(1.5), px(1.5)),
+                                ),
+                                rgb(0x393932),
+                            ));
+                        }
+                    }
+                    for (ty, shared) in lines {
+                        let mut path = PathBuilder::stroke(px(1.6));
+                        if shared {
+                            path = path.dash_array(&[px(5.), px(4.)]);
+                        }
+                        path.move_to(at(x - wide + nw / 2., y));
+                        path.cubic_bezier_to(at(x + wide - nw / 2., ty), at(x, y), at(x, ty));
+                        if let Ok(p) = path.build() {
+                            window.paint_path(p, rgb(if shared { RULE } else { OCHRE }));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+        for (j, nx, ny, reason) in nodes {
+            let e = &self.data.events[j];
+            let selected = j == i;
+            let accent = if selected { OXIDE } else { PATINA };
+            let text = |s: String, color| label(s, color).text_size(px(11. * z)).truncate();
+            area = area.child(
+                col()
+                    .id(("node", j))
+                    .absolute()
+                    .left(px(nx - nw / 2.))
+                    .top(px(ny - nh / 2.))
+                    .w(px(nw))
+                    .h(px(nh))
+                    .overflow_hidden()
+                    .justify_between()
+                    .p(px(12. * z))
+                    .bg(rgb(INK))
+                    .border_1()
+                    .border_color(rgb(accent))
+                    .hover(|s| s.border_color(rgb(PAPER)))
+                    .cursor_pointer()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(text(reason.into(), if selected { OCHRE } else { RULE }))
+                            .child(text(e.at.format("%H:%M:%S").to_string(), RULE)),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().size(px(12. * z)).rounded_full().bg(rgb(if selected {
+                                OXIDE
+                            } else {
+                                OCHRE
+                            })))
+                            .child(title(e.name()).text_size(px(16. * z))),
+                    )
+                    .child(text(e.summary(), RULE))
+                    .child(text(
+                        format!(
+                            "● {}   {}",
+                            e.status.to_uppercase(),
+                            e.source.to_uppercase()
+                        ),
+                        if e.problem() { 0xff9269 } else { OCHRE },
+                    ))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.follow(j);
+                        cx.notify();
+                    })),
+            );
+        }
+        if neighbors.is_empty() {
+            area = area.child(
+                label("No recorded connections in this window", RULE)
+                    .absolute()
+                    .left(px(x - 129.))
+                    .top(px(y + nh / 2. + 18.)),
+            );
+        }
+        area.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+            let delta = e.delta.pixel_delta(px(22.));
+            if e.modifiers.platform {
+                s.zoom((f32::from(delta.y) * 0.01).exp())
+            } else {
+                s.pan += delta;
+            }
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|s, e: &MouseDownEvent, _, _| s.drag = Some(e.position)),
+        )
+        .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            if e.pressed_button == Some(MouseButton::Left) {
+                if let Some(last) = s.drag {
+                    s.pan += e.position - last;
+                    s.drag = Some(e.position);
+                    cx.notify();
+                }
+            } else {
+                s.drag = None;
+            }
+        }))
+    }
+}
+
+impl Render for Leon {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width) - 558.;
+        let height = f32::from(viewport.height) - 202.;
+        let mut filter = row()
+            .id("repos")
+            .overflow_x_scroll()
+            .gap_1()
+            .h(px(46.))
+            .flex_none()
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .child(button("allrepos", "ALL", self.repo.is_none(), cx, |s| {
+                s.repo = None;
+                s.reset_filter();
+            }));
+        for (i, name) in self.data.repos.iter().enumerate() {
+            let name = name.clone();
+            filter = filter.child(button(
+                ("repo", i),
+                name.clone(),
+                self.repo.as_ref() == Some(&name),
+                cx,
+                move |s| {
+                    s.repo = Some(name.clone());
+                    s.reset_filter();
+                },
+            ));
+        }
+        let tools = row()
+            .h(px(46.))
+            .flex_none()
+            .px_3()
+            .gap_1()
+            .child(label("02  /  CONNECTIONS", INK))
+            .child(div().flex_1())
+            .child(button("minus", "−", false, cx, |s| s.zoom(0.85)))
+            .child(button(
+                "reset",
+                format!("{:.0}%", self.zoom * 100.),
+                false,
+                cx,
+                |s| s.select(s.selected),
+            ))
+            .child(button("plus", "+", false, cx, |s| s.zoom(1.15)));
+        let graph = col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(tools)
+            .child(self.graph(width, height, cx));
+        let body = row()
+            .flex_1()
+            .min_h_0()
+            .child(self.list(cx))
+            .child(graph)
+            .child(self.inspector(cx));
+        let stamp = self
+            .cutoff
+            .map(|t| t.format("AS OF  %d %b %Y  %H:%M:%S UTC").to_string())
+            .unwrap_or("RETAINED HISTORY".to_string());
+        let foot = row()
+            .h(px(46.))
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .child(button("back", "←", false, cx, |s| s.history(true)))
+            .child(label(stamp, INK))
+            .child(button("next", "→", false, cx, |s| s.history(false)))
+            .child(button("live", "LIVE", self.cutoff.is_none(), cx, |s| {
+                s.cutoff = None;
+                s.reset_filter();
+            }))
+            .child(div().flex_1())
+            .child(label("━━  RECORDED PARENT", RUST))
+            .child(label("┄┄  SHARED ID", MUTED))
+            .child(div().flex_1())
+            .child(label("↑ ↓  STEP    0  CENTER    ESC  CLEAR", MUTED));
+        col()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .bg(rgb(PAPER))
+            .font_family("Geist")
+            .text_color(rgb(INK))
+            .text_size(px(13.))
+            .child(self.top(cx))
+            .child(filter)
+            .child(body)
+            .child(foot)
+    }
+}
+
+pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
+    Application::new().run(move |cx| {
+        cx.text_system()
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../fonts/Geist.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../fonts/GeistMono.ttf")),
+            ])
+            .expect("embedded Geist fonts");
+        let bounds = Bounds::centered(None, size(px(1360.), px(830.)), cx);
+        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1120.), px(600.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Leon".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(move |cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus);
+                    let mut view = Leon {
+                        data,
+                        selected: None,
+                        repo: None,
+                        tab: Tab::All,
+                        query: String::new(),
+                        searching: false,
+                        cutoff: None,
+                        show_gaps: false,
+                        zoom: 1.,
+                        pan: Point::default(),
+                        drag: None,
+                        focus,
+                        scroll: ScrollHandle::new(),
+                    };
+                    let initial = (0..view.data.events.len())
+                        .find(|i| !view.neighbors(*i).is_empty())
+                        .or_else(|| (!view.data.events.is_empty()).then_some(0));
+                    view.select(initial);
+                    cx.spawn(async move |weak, cx| {
+                        let mut sources = sources;
+                        loop {
+                            Timer::after(Duration::from_secs(2)).await;
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let mut fresh = sources.read();
+                                    if let Err(e) = store::sync(&mut db, &mut fresh) {
+                                        fresh.gaps.push(format!("Index unavailable: {e}"));
+                                    }
+                                    (sources, db, fresh)
+                                })
+                                .await;
+                            (sources, db) = (result.0, result.1);
+                            if weak
+                                .update(cx, |v: &mut Leon, cx| {
+                                    if v.data != result.2 {
+                                        v.refresh(result.2);
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    view
+                })
+            },
+        )
+        .expect("open Leon window");
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, Leon, Link, Point, ScrollHandle, Snapshot, Tab};
+    fn view() -> Leon<()> {
+        Leon {
+            data: Snapshot {
+                events: crate::tests::chain(),
+                ..Default::default()
+            },
+            selected: Some(1),
+            repo: None,
+            tab: Tab::All,
+            query: String::new(),
+            searching: false,
+            cutoff: None,
+            show_gaps: false,
+            zoom: 1.,
+            pan: Point::default(),
+            drag: None,
+            focus: (),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    #[test]
+    fn history_uses_only_events_at_the_cutoff() {
+        let mut v = view();
+        let now = v.data.events[0].at;
+        let duplicate = Event {
+            id: "later".into(),
+            at: now + chrono::Duration::seconds(1),
+            ..v.data.events[1].clone()
+        };
+        v.data.events.insert(0, duplicate);
+        assert!(!v.neighbors(3).contains(&(2, Link::Parent)));
+        v.cutoff = Some(now);
+        assert!(v.neighbors(3).contains(&(2, Link::Parent)));
+    }
+
+    #[test]
+    fn changes_reapply_the_filter_to_selection() {
+        let mut v = view();
+        v.tab = Tab::Signals;
+        let mut changed = v.data.clone();
+        changed.events[1].status = "passed".into();
+        v.refresh(changed);
+        assert_eq!(v.selected, None);
+    }
+
+    #[test]
+    fn recovered_coverage_reveals_graph() {
+        let mut v = view();
+        v.show_gaps = true;
+        v.refresh(v.data.clone());
+        assert!(!v.show_gaps);
+    }
+}

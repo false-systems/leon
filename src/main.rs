@@ -1,0 +1,94 @@
+mod event;
+mod store;
+#[cfg(test)]
+mod tests;
+mod ui;
+use std::path::PathBuf;
+use store::{Result, Snapshot, Sources};
+
+fn run() -> Result<i32> {
+    let mut paths = Vec::new();
+    let mut check = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--check" {
+            check = true;
+        } else if arg == "--help" || arg == "-h" {
+            println!(
+                "Usage: leon [--check] [CHECKOUT ...]\nInspect retained local events. --check prints counts without opening a window.\nExit codes: 0 read, 1 failed, 2 usage, 4 partial."
+            );
+            return Ok(0);
+        } else if arg.to_string_lossy().starts_with('-') {
+            eprintln!("leon: unknown option; try --help");
+            return Ok(2);
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
+    let dir = store::private_dir()?;
+    if paths.is_empty() {
+        let config = dir.join("checkouts.json");
+        match std::fs::read(config) {
+            Ok(bytes) => paths = serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                paths.push(std::env::current_dir()?)
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let ohjaa = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(
+            PathBuf::from(std::env::var_os("HOME").ok_or("HOME unavailable")?).join(".config"),
+        )
+        .join("ohjaa");
+    let sources = Sources::new(paths, ohjaa);
+    let mut db = store::open(&dir)?;
+    let mut snapshot = sources.read();
+    store::sync(&mut db, &mut snapshot)?;
+    if check {
+        return Ok(report(&snapshot));
+    }
+    ui::open(snapshot, sources, db);
+    Ok(0)
+}
+
+fn report(data: &Snapshot) -> i32 {
+    for msg in &data.gaps {
+        eprintln!("leon: {msg}");
+    }
+    for name in &data.repos {
+        let events: Vec<_> = data.events.iter().filter(|e| e.repo == *name).collect();
+        let mut causal = 0;
+        let mut shared = 0;
+        for (i, e) in events.iter().enumerate() {
+            for b in &events[..i] {
+                match event::link(e, b, &data.events, !data.incomplete.contains(name)) {
+                    Some(event::Link::Shared(_)) => shared += 1,
+                    Some(_) => causal += 1,
+                    None => (),
+                }
+            }
+        }
+        println!(
+            "{name}: {} retained · {causal} causal · {shared} shared",
+            events.len()
+        );
+    }
+    if data.gaps.is_empty() {
+        0
+    } else {
+        eprintln!("leon: partial coverage");
+        4
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(code) => std::process::ExitCode::from(code as u8),
+        Err(error) => {
+            eprintln!("leon: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,183 @@
+use super::event::{Event, Link, link};
+use super::store::{self, Sources};
+use serde_json::{Value, json};
+use std::fs;
+
+fn event(id: &str, source: &str, kind: &str, data: Value) -> Value {
+    json!({"id":id,"source":source,"type":kind,"data":data,
+        "timestamp":"2026-01-03T19:23:00+02:00","severity":"info",
+        "schema_id":format!("sdlc.{kind}"),"schema_version":"1",
+        "correlation_keys":["101-2"]})
+}
+
+pub(crate) fn chain() -> Vec<Event> {
+    let commit = "e".repeat(40);
+    let run = "b".repeat(64);
+    let start = event(
+        "work-101-2",
+        "toimija",
+        "work.started",
+        json!({"session":"101-2","program":"demo"}),
+    );
+    let mut check = event(
+        &"a".repeat(64),
+        "sykli",
+        "check.finished",
+        json!({"tree":"d".repeat(40),"run":run,"commit":null,"outcome":"failed","dirty":true}),
+    );
+    check["causation_id"] = start["id"].clone();
+    let mut trace = event(
+        &format!("demo-one-{commit}"),
+        "vessa",
+        "session.traced",
+        json!({"agent":"demo","session":"one","operation":"101-2","run":run,"commit":commit}),
+    );
+    trace["causation_id"] = check["id"].clone();
+    trace["correlation_keys"] = json!(["101-2", "one"]);
+    [start, check, trace]
+        .iter()
+        .map(|v| Event::parse("alpha", false, v).unwrap())
+        .collect()
+}
+
+#[test]
+fn retry_and_duplicate_are_different() {
+    let mut records = chain();
+    let edges = |r: &[Event]| link(&r[1], &r[2], r, true);
+    assert_eq!(
+        link(&records[1], &records[0], &records, true),
+        Some(Link::Parent)
+    );
+    assert_eq!(edges(&records), Some(Link::Child));
+    assert!(records[1].problem());
+    assert_eq!(records[1].commit, "");
+    let retry = Event {
+        id: "c".repeat(64),
+        run: "d".repeat(64),
+        status: "passed".into(),
+        ..records[1].clone()
+    };
+    records.push(retry);
+    assert_eq!(edges(&records), Some(Link::Child));
+    assert_eq!(
+        link(&records[3], &records[2], &records, true),
+        Some(Link::Shared("SAME WORK"))
+    );
+    records[3].run = records[1].run.clone();
+    assert_eq!(edges(&records), Some(Link::Shared("SAME WORK")));
+    records[3].repo = "other".into();
+    assert_eq!(edges(&records), Some(Link::Child));
+    assert_eq!(link(&records[3], &records[1], &records, true), None);
+    assert_eq!(
+        link(&records[1], &records[2], &records, false),
+        Some(Link::Shared("SAME WORK"))
+    );
+    records.remove(0);
+    assert_ne!(
+        link(&records[0], &records[1], &records, true),
+        Some(Link::Child)
+    );
+}
+
+#[test]
+fn subject_is_not_a_cause() {
+    let data = json!({"id":"item","kind":"decision","scope":"mine","title":"excluded words"});
+    let mut proposed = event("p", "ohjaa", "knowledge.proposed", data.clone());
+    proposed["correlation_keys"] = json!(["mine-item"]);
+    assert!(Event::parse("repo", false, &proposed).is_none());
+    let mut accepted = event("a", "ohjaa", "knowledge.accepted", data);
+    accepted["correlation_keys"] = proposed["correlation_keys"].clone();
+    let parse = |v: &Value| Event::parse("home", true, v).unwrap();
+    let mut events = vec![parse(&proposed), parse(&accepted)];
+    assert!(!format!("{events:?}").contains("excluded words"));
+    assert_eq!(
+        link(&events[0], &events[1], &events, true),
+        Some(Link::Shared("SAME TOPIC"))
+    );
+    accepted["causation_id"] = "p".into();
+    events[1] = parse(&accepted);
+    assert_eq!(
+        link(&events[0], &events[1], &events, true),
+        Some(Link::Child)
+    );
+    accepted["schema_version"] = "2".into();
+    assert!(Event::parse("home", true, &accepted).is_none());
+}
+
+#[test]
+fn no_forged_producer_or_dirty_commit() {
+    let mut v = event(
+        &"c".repeat(64),
+        "sykli",
+        "check.finished",
+        json!({"dirty":true,"tree":"d".repeat(40),
+        "run":null,"commit":"e".repeat(40),"outcome":"passed"}),
+    );
+    assert!(Event::parse("r", false, &v).is_none());
+    v["data"]["commit"] = Value::Null;
+    assert!(Event::parse("r", false, &v).is_some());
+    v["source"] = "vessa".into();
+    assert!(Event::parse("r", false, &v).is_none());
+    v["source"] = "sykli".into();
+    v["data"]["outcome"] = "ok".into();
+    assert!(Event::parse("r", false, &v).is_none());
+}
+
+#[test]
+fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "leon-test-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let events = dir.join(".git/false/occurrences");
+    fs::create_dir_all(&events).unwrap();
+    let mut db = store::open(&dir).unwrap();
+    let sources = Sources::new(vec![dir.clone(), dir.clone()], dir.join("none"));
+    let file = events.join("work-101-2.json");
+    let v = event(
+        "work-101-2",
+        "toimija",
+        "work.started",
+        json!({"session":"101-2","program":"demo","body":"not retained"}),
+    );
+    fs::write(&file, v.to_string()).unwrap();
+    let mut snapshot = sources.read();
+    assert_eq!(snapshot.repos.len(), 2);
+    assert_eq!(snapshot.events.len(), 1);
+    assert!(snapshot.gaps.is_empty());
+    assert_eq!(
+        snapshot.events[0].at.to_rfc3339(),
+        "2026-01-03T17:23:00+00:00"
+    );
+    store::sync(&mut db, &mut snapshot).unwrap();
+    let changes = db.total_changes();
+    store::sync(&mut db, &mut snapshot).unwrap();
+    assert_eq!(db.total_changes(), changes);
+    std::os::unix::fs::symlink(&file, events.join("bad.json")).unwrap();
+    fs::write(events.join("missing.json"), b"{").unwrap();
+    let partial = sources.read();
+    assert!(!partial.gaps.is_empty());
+    assert_eq!(partial.events.len(), 1);
+    fs::remove_file(file).unwrap();
+    let mut next = sources.read();
+    store::sync(&mut db, &mut next).unwrap();
+    assert!(next.events.is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM event", [], |row| row
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}

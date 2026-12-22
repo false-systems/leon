@@ -1,0 +1,106 @@
+{
+  "schema": "sykli-contract.v1",
+  "tasks": [
+    {
+      "name": "fmt",
+      "run": "cargo fmt --check",
+      "inputs": [
+        ".gitignore",
+        ".toimija/repo.yaml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "fonts/Geist-OFL.txt",
+        "fonts/Geist.ttf",
+        "fonts/GeistMono-OFL.txt",
+        "fonts/GeistMono.ttf",
+        "macos/Info.plist",
+        "macos/Leon.icns",
+        "rust-toolchain.toml",
+        "src/event.rs",
+        "src/main.rs",
+        "src/store.rs",
+        "src/tests.rs",
+        "src/ui.rs"
+      ]
+    },
+    {
+      "name": "clippy",
+      "run": "cargo clippy --locked --target-dir target --all-targets -- -D warnings",
+      "after": [
+        "fmt"
+      ],
+      "inputs": [
+        ".gitignore",
+        ".toimija/repo.yaml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "fonts/Geist-OFL.txt",
+        "fonts/Geist.ttf",
+        "fonts/GeistMono-OFL.txt",
+        "fonts/GeistMono.ttf",
+        "macos/Info.plist",
+        "macos/Leon.icns",
+        "rust-toolchain.toml",
+        "src/event.rs",
+        "src/main.rs",
+        "src/store.rs",
+        "src/tests.rs",
+        "src/ui.rs"
+      ]
+    },
+    {
+      "name": "test",
+      "run": "cargo test --locked --target-dir target",
+      "after": [
+        "fmt"
+      ],
+      "inputs": [
+        ".gitignore",
+        ".toimija/repo.yaml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "fonts/Geist-OFL.txt",
+        "fonts/Geist.ttf",
+        "fonts/GeistMono-OFL.txt",
+        "fonts/GeistMono.ttf",
+        "macos/Info.plist",
+        "macos/Leon.icns",
+        "rust-toolchain.toml",
+        "src/event.rs",
+        "src/main.rs",
+        "src/store.rs",
+        "src/tests.rs",
+        "src/ui.rs"
+      ]
+    },
+    {
+      "name": "build",
+      "run": "cargo build --locked --target-dir target",
+      "after": [
+        "fmt"
+      ],
+      "inputs": [
+        ".gitignore",
+        ".toimija/repo.yaml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "fonts/Geist-OFL.txt",
+        "fonts/Geist.ttf",
+        "fonts/GeistMono-OFL.txt",
+        "fonts/GeistMono.ttf",
+        "macos/Info.plist",
+        "macos/Leon.icns",
+        "rust-toolchain.toml",
+        "src/event.rs",
+        "src/main.rs",
+        "src/store.rs",
+        "src/tests.rs",
+        "src/ui.rs"
+      ]
+    }
+  ]
+}
