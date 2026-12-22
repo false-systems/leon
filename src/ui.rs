@@ -1,4 +1,5 @@
 mod briefing;
+mod live;
 mod reading;
 use crate::context::{Library, Report, Subjects};
 use crate::event::{Event, Link, link};
@@ -47,6 +48,7 @@ fn tone(e: &Event) -> u32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Live,
     Briefing,
     All,
     Work,
@@ -61,12 +63,13 @@ impl Tab {
             Self::Signals => e.problem(),
             Self::Work => !e.work.is_empty() || !e.operation.is_empty(),
             Self::Knowledge => e.source == "ohjaa",
-            Self::Briefing | Self::Library => false,
+            Self::Live | Self::Briefing | Self::Library => false,
         }
     }
 }
 
 struct Leon<F = FocusHandle> {
+    board: Option<live::Board>,
     brief: briefing::State,
     library: Library,
     map: bool,
@@ -95,7 +98,7 @@ impl<F> Leon<F> {
             }
             self.brief.refresh();
         }
-        if self.tab == Tab::Briefing || tab == Tab::Briefing {
+        if self.tab == Tab::Briefing || matches!(tab, Tab::Live | Tab::Briefing) {
             self.searching = false;
             self.query.clear();
             self.repo = None;
@@ -327,7 +330,20 @@ impl Leon {
             cx.quit();
             return;
         }
-        if self.tab == Tab::Briefing && !matches!(k.key.as_str(), "b" | "1" | "2" | "3" | "4") {
+        if !self.searching && k.key == "l"
+            || self.tab != Tab::Live
+                && !self.searching
+                && k.key == "escape"
+                && self.query.is_empty()
+                && !self.show_gaps
+        {
+            self.switch(Tab::Live);
+            cx.notify();
+            return;
+        }
+        if matches!(self.tab, Tab::Live | Tab::Briefing)
+            && !matches!(k.key.as_str(), "b" | "1" | "2" | "3" | "4")
+        {
             if k.modifiers.platform && k.key == "k" || k.key == "/" {
                 self.switch(Tab::All);
             } else {
@@ -480,6 +496,7 @@ impl Leon {
                 )
         };
         for (id, name, tab) in [
+            ("live", "←  NOW", Tab::Live),
             ("briefing", "EXPRESS", Tab::Briefing),
             ("all", "01  TIMELINE", Tab::All),
             ("work", "02  WORK", Tab::Work),
@@ -720,7 +737,7 @@ impl Leon {
                     "No matching proposals or acceptances in this history. Current shows the knowledge that applies now."
                 }
                 Tab::Signals => "No matching failures or review concerns in retained events.",
-                Tab::All | Tab::Briefing => {
+                Tab::All | Tab::Briefing | Tab::Live => {
                     "No events here. Select another repository or clear search with Esc."
                 }
             };
@@ -886,15 +903,18 @@ impl Render for Leon {
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .bg(rgb(if self.tab == Tab::Briefing {
+            .bg(rgb(if matches!(self.tab, Tab::Briefing | Tab::Live) {
                 SLEEVE
             } else {
                 PAPER
             }))
             .font_family("Geist")
             .text_color(rgb(INK))
-            .text_size(px(13.))
-            .child(self.top(cx));
+            .text_size(px(13.));
+        if self.tab == Tab::Live {
+            return page.child(self.live(cx));
+        }
+        let page = page.child(self.top(cx));
         if self.tab == Tab::Briefing {
             return page.child(self.briefing(cx));
         }
@@ -1033,6 +1053,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
                     let view = Leon {
+                        board: None,
                         brief: Default::default(),
                         library: Library {
                             checkouts: sources.checkouts(),
@@ -1043,7 +1064,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                         data,
                         selected: None,
                         repo: None,
-                        tab: Tab::Briefing,
+                        tab: Tab::Live,
                         query: String::new(),
                         searching: false,
                         cutoff: None,
@@ -1054,6 +1075,36 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                         focus,
                         scroll: ScrollHandle::new(),
                     };
+                    let paths = sources.checkouts();
+                    cx.spawn(async move |weak, cx| {
+                        loop {
+                            let paths = paths.clone();
+                            let mut board = cx
+                                .background_executor()
+                                .spawn(async move { live::Board::read(&paths) })
+                                .await;
+                            if weak
+                                .update(cx, |v: &mut Leon, cx| {
+                                    board.observe(
+                                        v.board.as_ref(),
+                                        chrono::DateTime::<chrono::Utc>::from(
+                                            std::time::SystemTime::now(),
+                                        )
+                                        .timestamp(),
+                                    );
+                                    v.board = Some(board);
+                                    if v.tab == Tab::Live {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            Timer::after(Duration::from_secs(5)).await;
+                        }
+                    })
+                    .detach();
                     cx.spawn(async move |weak, cx| {
                         let mut sources = sources;
                         let mut previous: Option<(Snapshot, Instant)> = None;
@@ -1112,6 +1163,7 @@ mod tests {
     use super::{Event, Leon, Link, Point, ScrollHandle, Snapshot, Tab};
     pub(super) fn view() -> Leon<()> {
         Leon {
+            board: None,
             brief: Default::default(),
             library: Default::default(),
             map: false,
@@ -1133,6 +1185,16 @@ mod tests {
             focus: (),
             scroll: ScrollHandle::new(),
         }
+    }
+
+    #[test]
+    fn now_does_not_keep_focus_in_a_hidden_history_search() {
+        let mut v = view();
+        v.searching = true;
+        v.query = "check".into();
+        v.switch(Tab::Live);
+        assert!(!v.searching);
+        assert!(v.query.is_empty());
     }
 
     #[test]

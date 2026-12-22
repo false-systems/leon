@@ -21,7 +21,22 @@ An installed Leon.app opens the same view from Finder.
 
 ## Read the work
 
-**Express** opens on a graph. Read left to right: recent change → repository
+**Now** opens with one row per open Toimija session on this Mac: agent,
+task, latest step. It polls `toimija sessions --json` in the selected
+checkouts and `--outside-repos` for workspace sessions every five seconds.
+It can't see unwrapped agents. An open session can be idle.
+Use `toimija intent "Fix the failing login test"` inside a session to update
+its task. Without intent Leon falls back to the role, name or branch.
+
+Progress shows a running development tool (sampled from local process
+names and parent IDs, not arguments), or the last recorded step with that
+session ID. A tool that disappears is marked last seen, not passed.
+With neither, a Git tip committed since launch in a selected,
+explicitly scoped checkout is labeled **In scope**, not attributed to the
+agent. Heartbeats aren't steps. These reports stay in memory, not SQLite.
+**History** opens the earlier views. Use **Now** or L to return.
+
+**Express** shows a graph. Read left to right: recent change → repository
 and pull request → recorded checks and review → outcome. Select a row to
 see the branch tip's subject, when available, and open individual events.
 When a launch has a shared work ID, Express groups the tagged events first,

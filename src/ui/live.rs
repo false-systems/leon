@@ -1,0 +1,571 @@
+//! Display-only projection of Toimija's open sessions, not a second event store.
+use super::*;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct Board {
+    rows: BTreeMap<String, Worker>,
+    gaps: BTreeSet<String>,
+}
+
+struct Worker {
+    agent: String,
+    task: String,
+    place: String,
+    started: i64,
+    state: &'static str,
+    pid: Option<u32>,
+    running: Option<&'static str>,
+    observed: Option<(i64, &'static str)>,
+    roots: BTreeSet<PathBuf>,
+    nearby: Option<(i64, String, String)>,
+}
+
+fn line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Worker {
+    fn parse(v: &Value, repo: &str) -> Option<Self> {
+        let argv = v["agent"].as_array()?;
+        let program = Path::new(argv.first()?.as_str()?).file_name()?.to_str()?;
+        let agent = match program {
+            "codex" => "Codex",
+            "claude" => "Claude",
+            "vibe" => "Vibe",
+            "opencode" => "OpenCode",
+            other => other,
+        };
+        let branch = v["work"].as_str().filter(|s| !s.is_empty());
+        let place = if let Some(b) = branch {
+            format!("{repo} / {b}")
+        } else {
+            v["worktree"]
+                .as_str()
+                .and_then(|s| Path::new(s).file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(repo)
+                .to_owned()
+        };
+        let task = ["intent", "role", "name"]
+            .iter()
+            .filter_map(|k| v[*k].as_str())
+            .map(line)
+            .find(|s| !s.is_empty())
+            .or_else(|| branch.map(str::to_owned))
+            .unwrap_or_else(|| "No task declared".into());
+        let state = match (v["liveness"].as_str()?, v["pid_check"].as_str()?) {
+            ("stale", _) => "Stale session",
+            ("active", "alive") => "Open",
+            ("active", "unknown") => "Unconfirmed",
+            _ => return None,
+        };
+        let mut roots = BTreeSet::new();
+        if let Some(dir) = v["worktree"]
+            .as_str()
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+        {
+            for scope in v["scope"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !scope.is_empty() {
+                    roots.insert(dir.join(scope));
+                }
+            }
+        }
+        Some(Self {
+            pid: v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            running: None,
+            observed: None,
+            roots,
+            nearby: None,
+            agent: line(agent),
+            place,
+            task,
+            started: v["started_at"].as_i64()?,
+            state,
+        })
+    }
+}
+
+impl Board {
+    // A tool that disappeared may have failed. Remember the observation,
+    // never turn it into a result or keep it once the session disappears.
+    pub(super) fn observe(&mut self, previous: Option<&Self>, now: i64) {
+        for (id, worker) in &mut self.rows {
+            worker.observed = worker.running.map(|step| (now, step)).or_else(|| {
+                previous?
+                    .rows
+                    .get(id)
+                    .filter(|old| old.started == worker.started && old.task == worker.task)?
+                    .observed
+            });
+        }
+    }
+
+    fn ingest(&mut self, repo: &str, v: &Value, partial: bool) {
+        if partial || v["coverage"]["status"] != "available" {
+            self.gaps.insert(format!("{repo}: partial session list"));
+            if let Some(warnings) = v["warnings"].as_array() {
+                for warning in warnings {
+                    if let Some(message) = warning["message"].as_str() {
+                        self.gaps.insert(format!("{repo}: {}", line(message)));
+                    }
+                }
+            }
+        }
+        for list in std::iter::once(&v["sessions"]).chain(v.get("elsewhere")) {
+            let Some(rows) = list.as_array() else {
+                self.gaps.insert(format!("{repo}: unreadable session list"));
+                continue;
+            };
+            for v in rows {
+                let (Some(id), Some(worker)) = (
+                    v["id"].as_str().filter(|s| !s.is_empty()),
+                    Worker::parse(v, repo),
+                ) else {
+                    self.gaps.insert(format!("{repo}: unreadable session"));
+                    continue;
+                };
+                self.rows.entry(id.into()).or_insert(worker);
+            }
+        }
+    }
+
+    pub(super) fn read(paths: &[(String, PathBuf)]) -> Self {
+        let mut board = Self::default();
+        let outside = ("Workspace".to_owned(), PathBuf::from("/"));
+        for (repo, path) in std::iter::once(&outside).chain(paths) {
+            let mut cmd = crate::local::local("toimija", path);
+            cmd.args(["sessions", "--json"]);
+            if path == Path::new("/") {
+                cmd.arg("--outside-repos");
+            }
+            match cmd.output() {
+                Ok(out)
+                    if matches!(out.status.code(), Some(0 | 4))
+                        && let Ok(v) = serde_json::from_slice(&out.stdout) =>
+                {
+                    board.ingest(repo, &v, !out.status.success())
+                }
+                _ => {
+                    board.gaps.insert(format!("{repo}: sessions unavailable"));
+                }
+            }
+        }
+        if board.rows.values().any(|w| !w.roots.is_empty()) {
+            for (repo, path) in paths {
+                if board.scoped_tips(repo, path).is_none() {
+                    board
+                        .gaps
+                        .insert(format!("{repo}: checkout activity incomplete"));
+                }
+            }
+        }
+        if !board.rows.is_empty() {
+            match std::process::Command::new("/bin/ps")
+                .args(["-axo", "pid=,ppid=,comm="])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    board.running(&String::from_utf8_lossy(&out.stdout))
+                }
+                _ => {
+                    board.gaps.insert("Running tools unavailable".into());
+                }
+            }
+        }
+        board
+    }
+
+    // Sample executable names only. Walk back to the nearest launcher,
+    // never credit a nested agent's tools to its parent.
+    fn running(&mut self, processes: &str) {
+        let mut parents = BTreeMap::new();
+        let mut work = Vec::new();
+        for line in processes.lines() {
+            let Some((pid, tail)) = line.trim_start().split_once(char::is_whitespace) else {
+                continue;
+            };
+            let Some((parent, executable)) = tail.trim_start().split_once(char::is_whitespace)
+            else {
+                continue;
+            };
+            let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
+                continue;
+            };
+            let Some(name) = executable.trim().rsplit('/').next() else {
+                continue;
+            };
+            parents.insert(pid, (parent, name));
+            let step = match name {
+                "rustc" => "Compiling",
+                "clippy-driver" => "Checking code",
+                "rustfmt" => "Formatting",
+                "cargo" => "Running Cargo",
+                "sykli" => "Running Sykli",
+                _ => continue,
+            };
+            work.push((parent, step));
+        }
+        for (mut parent, step) in work {
+            for _ in 0..32 {
+                let Some(&(next, name)) = parents.get(&parent) else {
+                    break;
+                };
+                if name == "toimija" {
+                    if let Some(w) = self
+                        .rows
+                        .values_mut()
+                        .find(|w| w.pid == Some(parent) && w.state == "Open")
+                    {
+                        w.running = Some(step);
+                    }
+                    break;
+                }
+                parent = next;
+            }
+        }
+    }
+
+    // A folder declaration isn't authorship. Read only commits in the
+    // configured clone, never execute a command at a marker-supplied path.
+    fn scoped_tips(&mut self, repo: &str, path: &Path) -> Option<()> {
+        let out = crate::local::local("git", path)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output()
+            .ok()?;
+        out.status.success().then_some(())?;
+        let mut root = None;
+        let mut tips = BTreeMap::new();
+        for field in out.stdout.split(|b| *b == 0) {
+            if let Some(raw) = field.strip_prefix(b"worktree ") {
+                root = Some(PathBuf::from(std::str::from_utf8(raw).ok()?));
+            } else if let Some(hash) = field.strip_prefix(b"HEAD ")
+                && let Some(dir) = root.take()
+                && self.rows.values().any(|w| w.roots.contains(&dir))
+                && matches!(hash.len(), 40 | 64)
+                && hash.iter().all(u8::is_ascii_hexdigit)
+                && hash.iter().any(|b| *b != b'0')
+            {
+                tips.entry(std::str::from_utf8(hash).ok()?)
+                    .or_insert_with(Vec::new)
+                    .push(dir);
+            }
+        }
+        if tips.is_empty() {
+            return Some(());
+        }
+        let log = crate::local::local("git", path)
+            .args([
+                "--no-replace-objects",
+                "--no-lazy-fetch",
+                "log",
+                "--no-walk",
+                "--no-show-signature",
+                "--no-patch",
+                "--no-notes",
+                "--format=%H%x00%ct%x00%s",
+            ])
+            .args(tips.keys())
+            .arg("--")
+            .output()
+            .ok()?;
+        log.status.success().then_some(())?;
+        for entry in String::from_utf8_lossy(&log.stdout).lines() {
+            let mut fields = entry.splitn(3, '\0');
+            let dirs = tips.get(fields.next()?)?;
+            let at = fields.next()?.parse().ok()?;
+            let subject: String = fields.next()?.chars().take(120).collect();
+            for worker in self.rows.values_mut() {
+                if at >= worker.started
+                    && dirs.iter().any(|p| worker.roots.contains(p))
+                    && worker.nearby.as_ref().is_none_or(|(t, _, _)| at > *t)
+                {
+                    worker.nearby = Some((at, repo.into(), subject.clone()));
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn latest<'a>(data: &'a Snapshot, id: &str, started: i64) -> Option<&'a Event> {
+    data.events
+        .iter()
+        .find(|e| e.operation == id && e.at.timestamp() >= started && e.kind != "work.started")
+}
+
+impl Leon {
+    pub(super) fn live(&self, cx: &mut Context<Self>) -> Div {
+        let header = row()
+            .mx_8()
+            .py_5()
+            .flex_none()
+            .child(div().size(px(14.)).rounded_full().bg(rgb(0xd64016)))
+            .child(
+                div()
+                    .ml_3()
+                    .font_family("Futura")
+                    .text_size(px(34.))
+                    .child("L E O N"),
+            )
+            .child(div().ml_5().child(label("NOW   /   THIS MAC", MUTED)))
+            .child(div().flex_1())
+            .child(button("history", "HISTORY  →", false, cx, |v| {
+                v.switch(Tab::Briefing)
+            }));
+        let mut page = col().size_full().child(header);
+        let Some(board) = &self.board else {
+            return page.child(div().mx_8().child(title("Reading open sessions…")));
+        };
+        let mut list = col()
+            .mx_8()
+            .flex_1()
+            .min_h_0()
+            .id("live")
+            .overflow_y_scroll();
+        let columns = row()
+            .mx_8()
+            .px_5()
+            .h(px(38.))
+            .flex_none()
+            .bg(rgb(INK))
+            .child(div().w(relative(0.20)).child(label("AGENT", SLEEVE)))
+            .child(div().w(relative(0.45)).child(label("TASK", SLEEVE)))
+            .child(label("PROGRESS", SLEEVE));
+        page = page.child(columns);
+        if board.rows.is_empty() {
+            let empty = if board.gaps.is_empty() {
+                "No open Toimija sessions on this Mac."
+            } else {
+                "No sessions visible. Some sources are unavailable."
+            };
+            list = list.child(div().py_6().child(title(empty)));
+        }
+        let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+        let mut rows: Vec<_> = board.rows.iter().collect();
+        rows.sort_by_key(|(_, w)| (w.state != "Open", std::cmp::Reverse(w.started)));
+        for (id, w) in rows {
+            let result = latest(&self.data, id, w.started);
+            let who = format!(
+                "{} · started {}",
+                w.state,
+                ago(now.saturating_sub(w.started))
+            );
+            let (step, status) = if let Some(e) = result {
+                let step = if e.kind == "session.traced" {
+                    self.data
+                        .subjects
+                        .get(e)
+                        .map_or_else(|| "Commit recorded".into(), |s| format!("Committed: {s}"))
+                } else {
+                    e.headline()
+                };
+                (
+                    step,
+                    format!("{} · {}", e.repo, ago(now - e.at.timestamp())),
+                )
+            } else if let Some((at, repo, subject)) = &w.nearby {
+                (
+                    format!("In scope: {subject}"),
+                    format!("{repo} commit · {}", ago(now.saturating_sub(*at))),
+                )
+            } else {
+                ("No step reported".into(), String::new())
+            };
+            let (step, status) = match (w.running, w.observed) {
+                (Some(tool), _) if result.is_some() => {
+                    (tool.to_owned(), format!("Last: {step} · {status}"))
+                }
+                (Some(tool), _) => (tool.to_owned(), "Running now".into()),
+                (None, Some((at, tool)))
+                    if result.is_none_or(|e| at > e.at.timestamp())
+                        && (result.is_some()
+                            || w.nearby.as_ref().is_none_or(|(t, _, _)| at > *t)) =>
+                {
+                    let mut note = format!("Last seen {}", ago(now - at));
+                    if result.is_some() {
+                        note.push_str(&format!(" · {step} · {status}"));
+                    }
+                    (format!("Last: {tool}"), note)
+                }
+                _ => (step, status),
+            };
+            let color = if w.running.is_some() {
+                0x335743
+            } else if result.is_some_and(Event::problem) {
+                RUST
+            } else {
+                INK
+            };
+            let text = |s: String| {
+                div()
+                    .text_size(px(21.))
+                    .line_height(px(27.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(s)
+            };
+            list = list.child(
+                row()
+                    .px_5()
+                    .py_6()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(RULE))
+                    .child(
+                        col()
+                            .w(relative(0.20))
+                            .pr_5()
+                            .gap_2()
+                            .child(text(w.agent.clone()))
+                            .child(label(who, MUTED)),
+                    )
+                    .child(
+                        col()
+                            .w(relative(0.45))
+                            .pr_6()
+                            .gap_2()
+                            .child(text(w.task.clone()))
+                            .child(label(w.place.clone(), MUTED)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(text(step).text_color(rgb(color)))
+                            .child(label(status, MUTED)),
+                    ),
+            );
+        }
+        for gap in &board.gaps {
+            list = list.child(div().py_2().child(label(gap.clone(), RUST)));
+        }
+        if !self.data.incomplete.is_empty() {
+            list = list.child(label(
+                format!(
+                    "Partial progress: {}",
+                    self.data
+                        .incomplete
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                RUST,
+            ));
+        }
+        page.child(list)
+    }
+}
+
+fn ago(seconds: i64) -> String {
+    match seconds {
+        ..0 => "time unknown".into(),
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        _ => format!("{}h ago", seconds / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Board, Event, Path, Snapshot, Value, latest};
+    use serde_json::json;
+
+    fn session(id: &str, pid: u32) -> Value {
+        json!({"agent":["/bin/codex","--model","example-v1","private prompt"],
+            "id":id,"started_at":100,"pid":pid,"worktree":"/work","scope":["project"],
+            "intent":"Fix tests","pid_check":"alive","liveness":"active"})
+    }
+
+    #[test]
+    fn workspace_deduplication_does_not_merge_two_agents_in_the_same_directory() {
+        let a = session("a", 10);
+        let mut b = session("b", 20);
+        b["agent"] = json!(["codex", "exec", "private", "--model", "not metadata"]);
+        b["intent"] = Value::Null;
+        let mut board = Board::default();
+        board.ingest(
+            "outside",
+            &json!({"coverage":{"status":"available"},"sessions":[a,b]}),
+            false,
+        );
+        board.ingest(
+            "project",
+            &json!({"sessions":[],"elsewhere":[a],"warnings":[{"message":"marker unreadable"}]}),
+            true,
+        );
+        assert_eq!(board.rows.len(), 2);
+        let w = &board.rows["a"];
+        assert_eq!(w.agent, "Codex");
+        assert_eq!(w.task, "Fix tests");
+        assert!(w.roots.contains(Path::new("/work/project")));
+        assert!(!w.roots.contains(Path::new("/work")));
+        assert_eq!(board.rows["b"].agent, "Codex");
+        assert_eq!(board.rows["b"].task, "No task declared");
+        assert!(board.gaps.contains("project: marker unreadable"));
+    }
+
+    #[test]
+    fn nested_and_unknown_workers_do_not_advance_the_parent() {
+        let mut board = Board::default();
+        let mut stale = session("stale", 30);
+        stale["liveness"] = json!("stale");
+        board.ingest(
+            "project",
+            &json!({"sessions":[session("a",10),session("b",20),stale]}),
+            false,
+        );
+        board.running("10 1 /bin/toimija\n11 10 codex\n20 11 /Tool Suite/toimija\n22 20 /bin/cargo\n30 1 toimija\n31 30 rustc\n40 11 toimija\n41 40 rustc");
+        assert_eq!(board.rows["b"].running, Some("Running Cargo"));
+        assert!(board.rows["a"].running.is_none());
+        assert!(board.rows["stale"].running.is_none());
+        board.observe(None, 150);
+        let mut next = Board::default();
+        next.ingest(
+            "project",
+            &json!({"sessions":[session("b",20),session("c",21)]}),
+            false,
+        );
+        next.observe(Some(&board), 160);
+        assert_eq!(next.rows["b"].running, None);
+        assert_eq!(next.rows["b"].observed, Some((150, "Running Cargo")));
+        assert_eq!(next.rows["c"].observed, None);
+        assert!(!next.rows.contains_key("a"));
+    }
+
+    #[test]
+    fn a_shared_goal_or_heartbeat_is_not_a_completed_session_step() {
+        let event = Event {
+            operation: "a".into(),
+            work: "common".into(),
+            kind: "check.finished".into(),
+            at: chrono::DateTime::from_timestamp(110, 0).unwrap(),
+            ..Default::default()
+        };
+        let data = Snapshot {
+            events: vec![
+                Event {
+                    operation: "b".into(),
+                    ..event.clone()
+                },
+                Event {
+                    kind: "work.started".into(),
+                    ..event.clone()
+                },
+                event.clone(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(latest(&data, "a", 100), Some(&event));
+        assert_eq!(latest(&data, "a", 111), None);
+    }
+}
