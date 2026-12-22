@@ -18,6 +18,6 @@ The command uses local Git, Sykli and Ohjaa without fetching. Exit 0 means
 the report was written without warnings. Exit 4 writes a partial report
 and prints the warnings, including missing tools. Exit 1 means failure.
 
-Copy the JSON file privately to the Mac. In Leon choose **Briefing → Open
+Copy the JSON file privately to the Mac. In Leon choose **Express → Open
 Linux report…** and select it. Only a snapshot is displayed. Take any
 actions on the original laptop after checking current status there.

@@ -43,6 +43,7 @@ fn stations(r: &Repo, linux: bool) -> [Station; 3] {
     [checks, review, approval]
 }
 
+mod express;
 mod rail;
 
 fn track(data: &Brief, repo: &Repo, linux: bool) -> ([Station; 3], bool) {
@@ -71,11 +72,13 @@ enum Focus {
     #[default]
     Overview,
     Checkout(usize),
-    Decision(usize),
 }
 
 #[derive(Default)]
 pub(super) struct State {
+    route: usize,
+    expanded: bool,
+    checkouts: bool,
     data: Option<Brief>,
     loading: bool,
     details: bool,
@@ -106,9 +109,16 @@ impl State {
         self.scroll.set_offset(Point::default());
     }
 
-    fn reset(&mut self) {
-        self.error = None;
+    pub(super) fn express(&mut self) {
+        self.checkouts = false;
         self.select(Focus::Overview);
+    }
+
+    fn reset(&mut self) {
+        self.route = 0;
+        self.expanded = false;
+        self.error = None;
+        self.express();
     }
 
     pub(super) fn refresh(&mut self) {
@@ -211,9 +221,7 @@ impl Leon {
                 ));
         };
         let linux = imported.is_some();
-        let source = imported.map_or("THIS MAC ONLY".to_owned(), |l| {
-            format!("LINUX  /  {}  /  SAVED REPORT", l.host)
-        });
+        let source = imported.map_or("THIS MAC".to_owned(), |l| format!("LINUX  /  {}", l.host));
         let history_warnings: &[String] = if linux { &[] } else { &self.warnings };
         let missing = !linux
             && self
@@ -221,91 +229,31 @@ impl Leon {
                 .incomplete
                 .iter()
                 .any(|r| r != "Ohjaa home" && !data.repos.iter().any(|repo| repo.name == *r));
-        let partial = !data.warnings.is_empty() || missing;
-        let n = data.decisions.len();
+        let partial = !data.warnings.is_empty() || missing || data.repos.is_empty();
         let focus = self.brief.focus;
         let selected = match focus {
             Focus::Checkout(i) => data.repos.get(i),
-            _ => None,
-        };
-        let decision = match focus {
-            Focus::Decision(i) => data.decisions.get(i),
-            _ => None,
-        };
-        let (eyebrow, headline, summary, action) = if let Some(repo) = selected {
-            let branch = if repo.branch.is_empty() {
-                "Branch unavailable"
-            } else {
-                &repo.branch
-            };
-            let change = repo.changes.first().map_or_else(
-                || "Git history unavailable".to_string(),
-                |c| c.subject.clone(),
-            );
-            (
-                format!("CHECKOUT   /   {branch}"),
-                repo.name.clone(),
-                change,
-                Focus::Overview,
-            )
-        } else if let Some((name, reason)) = decision {
-            (
-                name.clone(),
-                "Your decision".into(),
-                reason.clone(),
-                Focus::Overview,
-            )
-        } else if let Some((name, reason)) = data.decisions.first() {
-            let count = if partial {
-                format!("At least {n}")
-            } else {
-                n.to_string()
-            };
-            let headline = if n == 1 && !partial && name.ends_with("  /  Sykli") {
-                "Approval needed".to_owned()
-            } else if n == 1 {
-                format!("{count} decision")
-            } else {
-                format!("{count} decisions")
-            };
-            (
-                format!("NEEDS YOU    /    {name}"),
-                headline,
-                reason.clone(),
-                Focus::Decision(0),
-            )
-        } else if let Some(issue) = data.blocked.first() {
-            (
-                "CHECKED-OUT WORK".into(),
-                "Work is blocked".into(),
-                issue.clone(),
-                Focus::Overview,
-            )
-        } else if partial || data.repos.is_empty() {
-            (
-                "SOURCE NOTES".into(),
-                "Partial picture".into(),
-                "Some reports are incomplete. Check the source notes before acting.".into(),
-                Focus::Overview,
-            )
-        } else {
-            (
-                "CHECKED-OUT WORK".into(),
-                "No blockers reported".into(),
-                "No pending decisions in this snapshot. Select a track to inspect recent changes."
-                    .into(),
-                Focus::Overview,
-            )
+            Focus::Overview => None,
         };
         let mut header = row()
             .flex_none()
             .gap_3()
-            .child(
-                label(format!("{source}   /   {}", data.stamp), MUTED)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate(),
-            )
+            .child(label(source, MUTED).flex_1().min_w_0().truncate())
+            .child(label(data.stamp.clone(), MUTED).flex_none())
+            .child(button(
+                "checkouts",
+                if self.brief.checkouts {
+                    "BACK TO EXPRESS"
+                } else {
+                    "CHECKOUTS  →"
+                },
+                false,
+                cx,
+                |v| {
+                    v.brief.checkouts = !v.brief.checkouts;
+                    v.brief.select(Focus::Overview);
+                },
+            ))
             .when(
                 partial || !data.other.is_empty() || !history_warnings.is_empty(),
                 |h| {
@@ -342,7 +290,7 @@ impl Leon {
             })
             .child(open);
         if linux {
-            header = header.child(label("NOT LIVE", RUST));
+            header = header.child(label("SAVED", RUST).flex_none());
         }
         let mut body = col()
             .id("brief-content")
@@ -379,73 +327,23 @@ impl Leon {
                 );
             }
         }
-        let mut hero = row().flex_none().gap_6().child(
-            col()
+        if !self.brief.checkouts {
+            return col()
                 .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(label(eyebrow, RUST).text_size(px(13.)))
-                .child(
-                    row()
-                        .items_end()
-                        .child(
-                            title(headline)
-                                .text_size(px(66.))
-                                .line_height(px(78.))
-                                .min_w_0()
-                                .truncate(),
-                        )
-                        .child(
-                            div()
-                                .rounded_full()
-                                .bg(rgb(0xd64016))
-                                .size(px(13.))
-                                .mb(px(14.))
-                                .ml_1()
-                                .flex_none(),
-                        ),
-                )
-                .child(div().text_size(px(19.)).child(summary)),
-        );
-        if focus != Focus::Overview || action != Focus::Overview {
-            hero = hero.child(
-                row()
-                    .id("brief-action")
-                    .cursor_pointer()
-                    .flex_none()
-                    .bg(rgb(INK))
-                    .hover(|d| d.bg(rgb(RUST)))
-                    .px_6()
-                    .py_4()
-                    .child(
-                        title(if action == Focus::Overview {
-                            "Back to overview"
-                        } else {
-                            "Inspect decision  →"
-                        })
-                        .text_color(rgb(PAPER))
-                        .text_size(px(18.)),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.brief.select(action);
-                        cx.notify();
-                    })),
-            );
+                .min_h_0()
+                .child(header.mx_8())
+                .child(body.child(express::page(data, partial, linux, &self.brief, cx)));
         }
-        body = body.child(hero.pb_2());
-        if let Some((name, _)) = decision {
-            let help = if name.ends_with("  /  Sykli") {
-                "Run sykli status in the checkout to verify the branch and revision before approving."
-            } else {
-                "Run ohjaa review to inspect the full proposal and accept or reject it."
-            };
+        if let Some(repo) = selected {
             body = body.child(
-                title(format!(
-                    "{}{}",
-                    if linux { "On the Linux laptop: " } else { "" },
-                    help
-                ))
-                .flex_none(),
+                row()
+                    .gap_4()
+                    .flex_none()
+                    .child(title(repo.name.clone()).text_size(px(36.)).truncate())
+                    .child(label(repo.branch.clone(), MUTED).truncate())
+                    .child(button("all-checkouts", "ALL CHECKOUTS", false, cx, |v| {
+                        v.brief.select(Focus::Overview)
+                    })),
             );
         }
         if linux {
@@ -599,38 +497,6 @@ impl Leon {
             }
             body = body.child(tracks);
         }
-        if n > 0 {
-            body = body.child(section("Needs you"));
-            for (i, (name, reason)) in data.decisions.iter().enumerate() {
-                body = body.child(
-                    row()
-                        .id(("decision", i))
-                        .gap_4()
-                        .flex_none()
-                        .py_2()
-                        .cursor_pointer()
-                        .border_b_1()
-                        .border_color(rgb(RULE))
-                        .hover(|d| d.bg(rgb(0xe4ddca)))
-                        .child(label(format!("{:02}", i + 1), RUST))
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .flex_1()
-                                .min_w_0()
-                                .child(reason.clone()),
-                        )
-                        .child(label(name.clone(), MUTED).w(relative(0.30)))
-                        .child(label("INSPECT  →", RUST))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.brief.select(Focus::Decision(i));
-                            cx.notify();
-                        })),
-                );
-            }
-        } else if partial {
-            body = body.child(label("DECISION COVERAGE INCOMPLETE", RUST).flex_none());
-        }
         col().flex_1().min_h_0().child(header.mx_8()).child(body)
     }
 }
@@ -638,6 +504,19 @@ impl Leon {
 #[cfg(test)]
 mod tests {
     use super::Tab;
+
+    #[test]
+    fn returning_to_express_keeps_the_linux_snapshot() {
+        let mut v = super::super::tests::view();
+        v.switch(Tab::Briefing);
+        v.brief.finish_import(Ok(crate::linux::Laptop {
+            host: "linux".into(),
+            data: Default::default(),
+        }));
+        v.brief.checkouts = true;
+        v.switch(Tab::Briefing);
+        assert!(v.brief.show_linux && !v.brief.checkouts);
+    }
 
     #[test]
     fn failed_import_reveals_error_above_previous_report() {

@@ -21,7 +21,13 @@ An installed Leon.app opens the same view from Finder.
 
 ## Read the work
 
-**Briefing** opens first. It reads the last three first-parent Git subjects per
+**Express** opens on pending decisions and checked-out blockers. Select a row
+to bring it forward. **Inspect** shows the full reported text and where to
+act, never an approval button. An approval and its matching branch hold
+appear once. The signal marks the wait, not elapsed time or percent complete.
+An empty queue is distinguished from incomplete reporting.
+
+**Checkouts** opens the detailed track view. The snapshot uses the last three first-parent Git subjects per
 checkout, local `sykli status --json` against the last fetched base, and the
 machine-wide `ohjaa review --list --json` queue. Refresh to take another
 snapshot. Nothing is fetched or approved. A missing tool or incomplete report
@@ -34,7 +40,7 @@ Select it for the last three changes. A check mark is a reported pass, a
 pause is a hold and a hollow circle means missing evidence. The striped
 section begins at the first hold. When every checkout is at its fetched
 base, revision and commit time replace the inapplicable review and approval
-columns. **Inspect decision** shows where to act, not an approval button.
+columns.
 
 **Open Linux report…** reads a file copied from your second laptop, not
 its live state. The saved briefing shows the reported host and UTC time.
@@ -72,7 +78,7 @@ Ohjaa in `~/.cargo/bin` or on PATH for the current view.
 | Action | Control |
 |---|---|
 | Search a repository, ID, agent or status | ⌘K or /, then type; Esc clears |
-| Briefing / switch views | B / 1–4 |
+| Express / switch views | B / 1–4 |
 | Select an event | ↑ / ↓ |
 | Stop at the selection and step through timestamps | ← / →; LIVE returns to now |
 | Pan / zoom / recenter | Drag or scroll / ⌘ scroll or + and − / 0 |

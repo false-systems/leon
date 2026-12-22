@@ -88,6 +88,10 @@ struct Leon<F = FocusHandle> {
 impl<F> Leon<F> {
     fn switch(&mut self, tab: Tab) {
         if tab == Tab::Briefing {
+            if self.tab == Tab::Briefing {
+                self.brief.express();
+                return;
+            }
             self.brief.refresh();
         }
         if self.tab == Tab::Briefing || tab == Tab::Briefing {
@@ -299,7 +303,7 @@ impl Leon {
             cx.quit();
             return;
         }
-        if self.tab == Tab::Briefing && !matches!(k.key.as_str(), "1" | "2" | "3" | "4") {
+        if self.tab == Tab::Briefing && !matches!(k.key.as_str(), "b" | "1" | "2" | "3" | "4") {
             if k.modifiers.platform && k.key == "k" || k.key == "/" {
                 self.switch(Tab::All);
             } else {
@@ -393,17 +397,22 @@ impl Leon {
             .border_b_1()
             .border_color(rgb(INK))
             .flex_none()
-            .child(div().size(px(13.)).rounded_full().bg(rgb(OXIDE)))
+            .child(div().size(px(14.)).rounded_full().bg(rgb(0xd64016)))
             .child(
                 div()
                     .mr_5()
-                    .text_size(px(34.))
+                    .text_size(px(if self.tab == Tab::Briefing { 25. } else { 34. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK))
-                    .child("LEON"),
-            );
+                    .child(if self.tab == Tab::Briefing {
+                        "TRANS–LEON EXPRESS"
+                    } else {
+                        "LEON"
+                    }),
+            )
+            .when(self.tab == Tab::Briefing, |s| s.child(div().flex_1()));
         for (id, name, tab) in [
-            ("briefing", "BRIEFING", Tab::Briefing),
+            ("briefing", "EXPRESS", Tab::Briefing),
             ("all", "01  TIMELINE", Tab::All),
             ("work", "02  WORK", Tab::Work),
             ("alerts", "03  SIGNALS", Tab::Signals),
@@ -419,10 +428,10 @@ impl Leon {
                 },
             ));
         }
-        head = head.child(div().flex_1());
         if self.tab == Tab::Briefing {
-            return head.child(label("WORKSPACE", MUTED));
+            return head;
         }
+        head = head.child(div().flex_1());
         if self.tab == Tab::Library {
             head = head.child(label("OHJAA  /  CURRENT", MUTED));
         } else if partial {
