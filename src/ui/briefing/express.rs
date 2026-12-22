@@ -91,9 +91,6 @@ fn leg(data: &Brief, i: usize, j: usize) -> Leg {
     if let Some((_, reason)) = approval {
         detail.push_str(&format!("\n{reason}"));
     }
-    if approval.is_some() || !holds.is_empty() {
-        detail.push_str("\nInspect this checkout with sykli status.");
-    }
     let (outcome, why) = if let Some(reason) = holds
         .iter()
         .find(|s| !matches!(**s, "waiting for approval" | "checks pending"))
@@ -308,7 +305,7 @@ fn connectors(legs: &[Leg]) -> Div {
     )
 }
 
-fn work_row(task: Task, i: usize, open: bool, cx: &mut Context<Leon>) -> Div {
+fn work_row(task: Task, i: usize, open: bool, linux: bool, cx: &mut Context<Leon>) -> Div {
     let height = (task.legs.len() as f32 * STEP + 18.).max(90.);
     let mut group = row()
         .relative()
@@ -370,17 +367,22 @@ fn work_row(task: Task, i: usize, open: bool, cx: &mut Context<Leon>) -> Div {
             details = details.child(label(format!("GIT MERGE SOURCE   /   {source}"), MUTED));
         }
         for leg in task.legs {
+            let mut detail = leg.detail;
+            if matches!(
+                leg.outcome,
+                Outcome::Stuck | Outcome::Waiting | Outcome::Open
+            ) {
+                detail.push_str(if linux {
+                    "\nOn the Linux laptop, check this branch with sykli status."
+                } else {
+                    "\nOn this Mac, check this branch with sykli status."
+                });
+            }
             let mut item = row()
                 .gap_4()
                 .flex_none()
                 .child(title(leg.node).w(relative(0.18)))
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .flex_1()
-                        .min_w_0()
-                        .child(leg.detail),
-                );
+                .child(div().text_size(px(16.)).flex_1().min_w_0().child(detail));
             if let Some(idx) = leg.checkout {
                 item = item.child(button(
                     ("inspect", idx),
@@ -425,7 +427,7 @@ pub(super) fn page(
                 node: "Sykli".into(),
                 outcome: status,
                 why: route.status.into(),
-                detail: format!("{}\nInspect this branch with sykli status.", route.detail),
+                detail: route.detail,
                 checkout: None,
             }],
         });
@@ -459,7 +461,7 @@ pub(super) fn page(
     }
     let count = tasks.len();
     for (i, task) in tasks.into_iter().enumerate() {
-        page = page.child(work_row(task, i, state.open_row == Some(i), cx));
+        page = page.child(work_row(task, i, state.open_row == Some(i), linux, cx));
     }
     if !proposals.is_empty() {
         page = page.child(
