@@ -77,6 +77,13 @@ struct Leon<F = FocusHandle> {
 }
 
 impl<F> Leon<F> {
+    fn connection_title(&self, n: usize) -> String {
+        if !self.warnings.is_empty() {
+            return "CONNECTIONS  /  TOTAL UNKNOWN".into();
+        }
+        format!("{n} CONNECTIONS")
+    }
+
     fn visible(&self) -> Vec<usize> {
         self.data
             .events
@@ -462,7 +469,7 @@ impl Leon {
             info = info.child(field.flex_none());
         }
         let edges = self.neighbors(i);
-        info = info.child(label(format!("{} CONNECTIONS", edges.len()), RUST));
+        info = info.child(label(self.connection_title(edges.len()), RUST));
         for (j, l) in edges {
             let other = &self.data.events[j];
             info = info.child(button(
@@ -609,10 +616,17 @@ impl Leon {
         }
         if neighbors.is_empty() {
             area = area.child(
-                label("No recorded connections in this window", RULE)
-                    .absolute()
-                    .left(px(x - 129.))
-                    .top(px(y + nh / 2. + 18.)),
+                label(
+                    if self.warnings.is_empty() {
+                        "No recorded connections in this window"
+                    } else {
+                        "Incomplete connection history"
+                    },
+                    RULE,
+                )
+                .absolute()
+                .left(px(x - 129.))
+                .top(px(y + nh / 2. + 18.)),
             );
         }
         area.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
@@ -876,6 +890,17 @@ mod tests {
         changed.events[1].status = "passed".into();
         v.refresh(changed);
         assert_eq!(v.selected, None);
+    }
+
+    #[test]
+    fn incomplete_inspector_never_counts_hidden_links() {
+        let mut v = view();
+        v.data.incomplete.insert("alpha".into());
+        v.data.gaps.push("missing file".into());
+        v.refresh(v.data.clone());
+        for n in [0, 2] {
+            assert!(v.connection_title(n).contains("UNKNOWN"));
+        }
     }
 
     #[test]
