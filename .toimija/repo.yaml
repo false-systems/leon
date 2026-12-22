@@ -1,0 +1,21 @@
+repo:
+  name: leon
+  role: Native macOS explorer of local SDLC events and their recorded connections.
+  not:
+    - agent runner
+    - source of proof
+    - server
+context:
+  important_docs:
+    - README.md
+  safe_to_ignore:
+    - target/
+validation:
+  replace_inferred: true
+  fast:
+    - cargo test --locked
+  strict:
+    - sykli run
+boundaries:
+  - Local event files only. No conversation or decision text.
+  - A recorded occurrence does not establish proof or authority.

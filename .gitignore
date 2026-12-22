@@ -1,0 +1,6 @@
+/target/
+/.sykli/
+/.toimija/*
+!/.toimija/repo.yaml
+*.sqlite*
+.DS_Store
