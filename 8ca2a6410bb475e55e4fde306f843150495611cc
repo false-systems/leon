@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8ca2a6410bb475e55e4fde306f843150495611cc",
+  "head": "743b7a88b51babb7ed6facc66d59ec41abd972ed",
+  "base": "5429db1754519334453aee1b69df4c645f243b29",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/linux.rs:68 A blocker from one checkout can make another checkout with failed proof and a missing blocker appear fully covered because the importer checks the report-wide blocker list."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797948304,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "5613123f27fbba6382c63dc2c06a74d69676672c"
+}
