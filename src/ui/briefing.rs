@@ -1,18 +1,104 @@
 use super::*;
-use crate::brief::Brief;
+use crate::brief::{Brief, Repo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Station {
+    Pass(&'static str),
+    Hold(&'static str),
+    Skip(&'static str),
+    Unknown(&'static str),
+}
+
+fn stations(r: &Repo, linux: bool) -> [Station; 3] {
+    use Station::*;
+    let checks = match r.proof.as_str() {
+        "proven" => Pass("Passed"),
+        "failed" => Hold("Failed"),
+        "conflict" => Hold("Conflict"),
+        "pending" => Hold("Pending"),
+        "none" => Hold("No proof"),
+        _ => Unknown("Unknown"),
+    };
+    if linux {
+        return [checks, Unknown("Not saved"), Unknown("Not saved")];
+    }
+    let review = match r.review.as_str() {
+        "fine" => Pass("Passed"),
+        "overruled" => Skip("Overruled"),
+        "look" => Skip("Look"),
+        "blocking" => Hold("Blocking"),
+        "needed" => Hold("Needed"),
+        "not-needed" => Skip("Not required"),
+        "at-base" => Skip("At base"),
+        _ => Unknown("Unknown"),
+    };
+    let approval = match r.approval.as_str() {
+        "approved" => Pass("Approved"),
+        "not-needed" => Skip("Not required"),
+        "at-base" => Skip("At base"),
+        "needed" => Hold("Needs you"),
+        "stale" => Hold("Stale"),
+        _ => Unknown("Unknown"),
+    };
+    [checks, review, approval]
+}
+
+mod rail;
+
+fn track(data: &Brief, repo: &Repo, linux: bool) -> ([Station; 3], bool) {
+    let mut gates = stations(repo, linux);
+    let mut blocked = gates.iter().any(|g| matches!(g, Station::Hold(_)));
+    let key = format!("{} / {}: ", repo.name, repo.branch);
+    for reasons in data.blocked.iter().filter_map(|s| s.strip_prefix(&key)) {
+        blocked = true;
+        // The Linux snapshot records holds, not successful gate outcomes.
+        if linux {
+            for reason in reasons.split(" · ") {
+                match reason {
+                    "blocking review" => gates[1] = Station::Hold("Blocking"),
+                    "needs a current review" => gates[1] = Station::Hold("Needed"),
+                    "waiting for approval" => gates[2] = Station::Hold("Needs you"),
+                    _ => (),
+                }
+            }
+        }
+    }
+    (gates, blocked)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    #[default]
+    Overview,
+    Checkout(usize),
+    Decision(usize),
+}
 
 #[derive(Default)]
 pub(super) struct State {
     data: Option<Brief>,
     loading: bool,
     details: bool,
+    focus: Focus,
+    scroll: ScrollHandle,
     laptop: Option<crate::linux::Laptop>,
     show_linux: bool,
     error: Option<String>,
 }
 
 impl State {
+    fn select(&mut self, focus: Focus) {
+        self.focus = focus;
+        self.details = false;
+        self.scroll.set_offset(Point::default());
+    }
+
+    fn reset(&mut self) {
+        self.select(Focus::Overview);
+    }
+
     pub(super) fn refresh(&mut self) {
+        self.reset();
         self.show_linux = false;
         if !self.loading {
             self.data = None;
@@ -70,7 +156,7 @@ impl Leon {
                         v.brief.error = None;
                         v.brief.laptop = Some(laptop);
                         v.brief.show_linux = true;
-                        v.brief.details = false;
+                        v.brief.reset();
                     }
                     Err(msg) => v.brief.error = Some(msg),
                 }
@@ -131,89 +217,257 @@ impl Leon {
                 .any(|r| r != "Ohjaa home" && !data.repos.iter().any(|repo| repo.name == *r));
         let partial = !data.warnings.is_empty() || missing;
         let n = data.decisions.len();
-        let headline = match n {
-            0 if partial => "Decision coverage is incomplete".to_string(),
-            _ if partial => format!(
-                "At least {n} {} to review",
-                if n == 1 { "decision" } else { "decisions" }
-            ),
-            0 => "No decisions waiting".to_string(),
-            1 => "1 decision to review".to_string(),
-            _ => format!("{n} decisions to review"),
+        let focus = self.brief.focus;
+        let selected = match focus {
+            Focus::Checkout(i) => data.repos.get(i),
+            _ => None,
         };
-        let banner = row()
-            .px_6()
-            .py_4()
-            .gap_4()
-            .bg(rgb(INK))
-            .flex_none()
-            .child(
-                col()
-                    .flex_1()
-                    .gap_1()
-                    .child(label(
-                        format!(
-                            "{source}    /    {}    /    {}",
-                            data.stamp,
-                            if partial {
-                                "PARTIAL  ·  SEE SOURCE NOTES"
-                            } else if linux {
-                                "NOT LIVE"
-                            } else {
-                                "LOCAL SNAPSHOT"
-                            }
-                        ),
-                        OCHRE,
-                    ))
-                    .child(title(headline).text_size(px(29.)).text_color(rgb(PAPER))),
-            )
-            .child(
-                row()
-                    .bg(rgb(PAPER))
-                    .child(button(
-                        "update",
-                        if linux { "THIS MAC" } else { "REFRESH" },
-                        false,
-                        cx,
-                        |s| s.brief.refresh(),
-                    ))
-                    .when(self.brief.laptop.is_some() && !linux, |r| {
-                        r.child(button("linux", "LINUX", false, cx, |s| {
-                            s.brief.show_linux = true
-                        }))
-                    })
-                    .child(open),
-            );
-        let mut changes = col()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .child(section("What changed"))
-            .child(label("LATEST 3 COMMITS PER CHECKOUT   /   UTC", MUTED))
-            .child(div().text_color(rgb(MUTED)).child(if linux {"Saved on the Linux laptop. Open a newer report to update it. Timeline and Knowledge stay on this Mac."} else {"Git can include changes from either laptop. Open a Linux report for the other laptop’s local work."}));
-        for (i, repo) in data.repos.iter().enumerate() {
-            let status = if repo.proof.is_empty() {
-                "unknown"
+        let decision = match focus {
+            Focus::Decision(i) => data.decisions.get(i),
+            _ => None,
+        };
+        let (eyebrow, headline, summary, action) = if let Some(repo) = selected {
+            let branch = if repo.branch.is_empty() {
+                "Branch unavailable"
             } else {
-                &repo.proof
+                &repo.branch
             };
-            let mut item = col()
+            let change = repo.changes.first().map_or_else(
+                || "Git history unavailable".to_string(),
+                |c| c.subject.clone(),
+            );
+            (
+                format!("CHECKOUT   /   {branch}"),
+                repo.name.clone(),
+                change,
+                Focus::Overview,
+            )
+        } else if let Some((name, reason)) = decision {
+            (
+                name.clone(),
+                "Your decision".into(),
+                reason.clone(),
+                Focus::Overview,
+            )
+        } else if let Some((name, reason)) = data.decisions.first() {
+            let count = if partial {
+                format!("At least {n}")
+            } else {
+                n.to_string()
+            };
+            let headline = if n == 1 && !partial && name.ends_with("  /  Sykli") {
+                "Approval needed".to_owned()
+            } else if n == 1 {
+                format!("{count} decision")
+            } else {
+                format!("{count} decisions")
+            };
+            (
+                format!("NEEDS YOU    /    {name}"),
+                headline,
+                reason.clone(),
+                Focus::Decision(0),
+            )
+        } else if let Some(issue) = data.blocked.first() {
+            (
+                "CHECKED-OUT WORK".into(),
+                "Work is blocked".into(),
+                issue.clone(),
+                Focus::Overview,
+            )
+        } else if partial || data.repos.is_empty() {
+            (
+                "SOURCE NOTES".into(),
+                "Partial picture".into(),
+                "Some reports are incomplete. Check the source notes before acting.".into(),
+                Focus::Overview,
+            )
+        } else {
+            (
+                "CHECKED-OUT WORK".into(),
+                "No blockers reported".into(),
+                "No pending decisions in this snapshot. Select a track to inspect recent changes."
+                    .into(),
+                Focus::Overview,
+            )
+        };
+        let mut header = row()
+            .flex_none()
+            .gap_3()
+            .child(
+                label(format!("{source}   /   {}", data.stamp), MUTED)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .when(
+                partial || !data.other.is_empty() || !history_warnings.is_empty(),
+                |h| {
+                    let caption = match (partial, self.brief.details) {
+                        (true, false) => "PARTIAL  /  SHOW NOTES",
+                        (true, true) => "PARTIAL  /  HIDE NOTES",
+                        (false, false) => "BRANCHES & NOTES",
+                        (false, true) => "HIDE NOTES",
+                    };
+                    h.child(button(
+                        "details",
+                        caption,
+                        partial || self.brief.details,
+                        cx,
+                        |s| {
+                            s.brief.details = !s.brief.details;
+                            s.brief.scroll.set_offset(Point::default());
+                        },
+                    ))
+                },
+            )
+            .child(button(
+                "update",
+                if linux { "THIS MAC" } else { "REFRESH" },
+                false,
+                cx,
+                |s| s.brief.refresh(),
+            ))
+            .when(self.brief.laptop.is_some() && !linux, |h| {
+                h.child(button("linux", "LINUX", false, cx, |s| {
+                    s.brief.show_linux = true;
+                    s.brief.reset();
+                }))
+            })
+            .child(open);
+        if linux {
+            header = header.child(label("NOT LIVE", RUST));
+        }
+        let mut body = col()
+            .id("brief-content")
+            .track_scroll(&self.brief.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_8()
+            .pb_6()
+            .gap_2();
+        if let Some(msg) = &self.brief.error {
+            body = body.child(
+                title(format!("Linux report not loaded: {msg}"))
+                    .text_color(rgb(RUST))
+                    .flex_none(),
+            );
+        }
+        if self.brief.details {
+            if !data.other.is_empty() {
+                body = body.child(section("Other branches")).children(
+                    data.other
+                        .iter()
+                        .map(|msg| div().flex_none().child(msg.clone())),
+                );
+            }
+            if partial || !history_warnings.is_empty() {
+                body = body.child(section("Source notes")).children(
+                    data.warnings
+                        .iter()
+                        .chain(history_warnings)
+                        .map(|msg| div().flex_none().child(msg.clone())),
+                );
+            }
+        }
+        let mut hero = row().flex_none().gap_6().child(
+            col()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
-                .pb_3()
-                .border_b_1()
-                .border_color(rgb(RULE))
-                .flex_none()
+                .child(label(eyebrow, RUST).text_size(px(13.)))
                 .child(
                     row()
-                        .gap_3()
-                        .child(title(repo.name.clone()).text_size(px(18.)))
-                        .child(label(repo.branch.clone(), MUTED).truncate())
-                        .child(div().flex_1())
-                        .child(label(
-                            format!("PROOF  /  {}", status.to_uppercase()),
-                            if status == "proven" { 0x335743 } else { RUST },
-                        )),
-                );
+                        .items_end()
+                        .child(
+                            title(headline)
+                                .text_size(px(66.))
+                                .line_height(px(78.))
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(
+                            div()
+                                .rounded_full()
+                                .bg(rgb(0xd64016))
+                                .size(px(13.))
+                                .mb(px(14.))
+                                .ml_1()
+                                .flex_none(),
+                        ),
+                )
+                .child(div().text_size(px(19.)).child(summary)),
+        );
+        if focus != Focus::Overview || action != Focus::Overview {
+            hero = hero.child(
+                row()
+                    .id("brief-action")
+                    .cursor_pointer()
+                    .flex_none()
+                    .bg(rgb(INK))
+                    .hover(|d| d.bg(rgb(RUST)))
+                    .px_6()
+                    .py_4()
+                    .child(
+                        title(if action == Focus::Overview {
+                            "Back to overview"
+                        } else {
+                            "Inspect decision  →"
+                        })
+                        .text_color(rgb(PAPER))
+                        .text_size(px(18.)),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.brief.select(action);
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(hero.pb_2());
+        if let Some((name, _)) = decision {
+            let help = if name.ends_with("  /  Sykli") {
+                "Run sykli status in the checkout to verify the branch and revision before approving."
+            } else {
+                "Run ohjaa review to inspect the full proposal and accept or reject it."
+            };
+            body = body.child(
+                title(format!(
+                    "{}{}",
+                    if linux { "On the Linux laptop: " } else { "" },
+                    help
+                ))
+                .flex_none(),
+            );
+        }
+        if linux {
+            body = body.child(
+                label(
+                    "SAVED REPORT    /    TIMELINE AND KNOWLEDGE STAY ON THIS MAC",
+                    RUST,
+                )
+                .flex_none(),
+            );
+        }
+        if !data.blocked.is_empty() {
+            for msg in &data.blocked {
+                body = body.child(title(msg.clone()).text_color(rgb(RUST)).flex_none());
+            }
+        } else if missing || data.repos.is_empty() || data.repos.iter().any(|r| !r.status_known) {
+            let proven = data.repos.iter().filter(|r| r.proof == "proven").count();
+            let text = if proven == 0 {
+                "Checked-out branch status incomplete.".to_string()
+            } else {
+                format!(
+                    "Passing checks on {proven} checked-out branches. Branch reports are partial."
+                )
+            };
+            body = body.child(label(text, RUST).flex_none());
+        }
+        if let Focus::Checkout(i) = focus
+            && let Some(repo) = selected
+        {
+            body = body.child(label("RECENT COMMITS    /    UTC", MUTED).flex_none());
             for (j, change) in repo.changes.iter().enumerate() {
                 let name = repo.name.clone();
                 let id = change.id.clone();
@@ -222,10 +476,12 @@ impl Leon {
                     && self.data.events.iter().any(|e| {
                         e.repo == name && (e.commit == id || tip.as_ref() == Some(&e.commit))
                     });
-                let mut line = row()
+                let line = row()
                     .gap_3()
                     .py_1()
+                    .flex_none()
                     .child(label(change.stamp.clone(), MUTED).flex_none())
+                    .child(label(id.chars().take(8).collect::<String>(), MUTED).flex_none())
                     .child(
                         div()
                             .text_size(px(15.))
@@ -234,132 +490,190 @@ impl Leon {
                             .child(change.subject.clone()),
                     );
                 if matched {
-                    line = line.child(label("EVENTS  →", RUST));
-                    item = item.child(
+                    body = body.child(
                         line.id(("change", 3 * i + j))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0xe4ddca)))
+                            .child(label("EVENTS  →", RUST))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.open_history(&name, &id, tip.as_deref());
                                 cx.notify();
                             })),
                     );
                 } else {
-                    item = item.child(line);
+                    body = body.child(line);
                 }
             }
-            if repo.changes.is_empty() {
-                item = item.child(title("Git history unavailable"));
-            }
-            changes = changes.child(item);
         }
-        let mut next = col()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .child(section("What’s blocked"));
-        if data.blocked.is_empty() {
-            let summary = if missing
-                || data.repos.is_empty()
-                || data.repos.iter().any(|r| !r.status_known)
-            {
-                let proven = data.repos.iter().filter(|r| r.proof == "proven").count();
-                if proven > 0 {
-                    format!(
-                        "{proven} checked-out branches have passing proof. Branch reports are partial; see source notes."
-                    )
+        if !data.repos.is_empty() {
+            let at_base = !linux
+                && data.repos.iter().all(|r| {
+                    r.review == "at-base" && r.approval == "at-base" && !r.changes.is_empty()
+                });
+            let mut tracks = col().flex_none().child(rail::headings(at_base));
+            for (i, repo) in data.repos.iter().enumerate() {
+                let chosen = focus == Focus::Checkout(i);
+                let caption = repo
+                    .changes
+                    .first()
+                    .map_or_else(|| "History unavailable".to_string(), |c| c.subject.clone());
+                let (gates, blocked) = track(data, repo, linux);
+                let inspect = if chosen {
+                    "Selected"
+                } else if matches!(gates[2], Station::Hold(_)) {
+                    "Needs you  →"
+                } else if blocked {
+                    "Blocked  →"
                 } else {
-                    "Checked-out branch status incomplete. See source notes.".into()
-                }
-            } else {
-                "No reported blocker on the checked-out branches.".into()
-            };
-            next = next.child(title(summary));
-        }
-        for issue in &data.blocked {
-            next = next.child(title(issue.clone()).text_color(rgb(RUST)));
-        }
-        next = next.child(section("Needs you")).child(label(
-            "BRANCH APPROVALS   /   MACHINE-WIDE OHJAA QUEUE",
-            MUTED,
-        ));
-        for (name, reason) in &data.decisions {
-            next = next.child(
-                col()
-                    .gap_1()
-                    .border_l_2()
-                    .border_color(rgb(OXIDE))
-                    .pl_3()
-                    .flex_none()
-                    .child(label(name.clone(), RUST))
-                    .child(div().text_size(px(15.)).child(reason.clone())),
-            );
-        }
-        if n == 0 {
-            next = next.child(title(if partial {
-                "Some sources could not be read."
-            } else {
-                "No pending approval or proposal."
-            }));
-        }
-        next = next.child(label(
-            "INSPECT WITH  sykli status   /   DECIDE WITH  ohjaa review",
-            MUTED,
-        ));
-        let mut page = col().flex_1().min_h_0().child(banner);
-        if let Some(msg) = &self.brief.error {
-            page = page.child(
-                title(format!("Linux report not loaded: {msg}"))
-                    .p_3()
-                    .text_color(rgb(RUST)),
-            );
-        }
-        let mut body = col()
-            .id(("brief-content", usize::from(linux)))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_3()
-            .child(
-                row()
-                    .items_start()
-                    .flex_none()
-                    .gap_8()
-                    .child(changes)
-                    .child(next),
-            );
-        if partial || !data.other.is_empty() || !history_warnings.is_empty() {
-            let caption = if self.brief.details {
-                "HIDE OTHER BRANCHES & SOURCE NOTES"
-            } else {
-                "SHOW OTHER BRANCHES & SOURCE NOTES"
-            };
-            body =
-                body.child(
-                    row().child(button("details", caption, self.brief.details, cx, |s| {
-                        s.brief.details = !s.brief.details
-                    })),
-                );
-            if self.brief.details {
-                for msg in data
-                    .other
-                    .iter()
-                    .chain(&data.warnings)
-                    .chain(history_warnings)
-                {
-                    body = body.child(div().flex_none().child(msg.clone()));
-                }
+                    "Changes  →"
+                };
+                let lane = rail::lane(
+                    i,
+                    data.repos.len(),
+                    gates,
+                    blocked,
+                    repo.changes.first().filter(|_| at_base),
+                )
+                .child(
+                    row()
+                        .absolute()
+                        .left(relative(0.135))
+                        .top(px(4.))
+                        .w(relative(0.34))
+                        .gap_3()
+                        .child(
+                            title(repo.name.clone())
+                                .max_w(relative(0.45))
+                                .text_size(px(22.))
+                                .truncate(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(caption),
+                        ),
+                )
+                .child(
+                    col()
+                        .absolute()
+                        .left(relative(0.882))
+                        .w(relative(0.118))
+                        .top(px(20.))
+                        .child(title(inspect).text_size(px(16.)))
+                        .child(
+                            label(
+                                if repo.branch.is_empty() {
+                                    "Unknown".into()
+                                } else {
+                                    repo.branch.clone()
+                                },
+                                MUTED,
+                            )
+                            .truncate(),
+                        ),
+                )
+                .id(("lane", i))
+                .cursor_pointer()
+                .when(chosen, |s| s.text_color(rgb(RUST)))
+                .hover(|s| s.text_color(rgb(RUST)))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.brief.select(if chosen {
+                        Focus::Overview
+                    } else {
+                        Focus::Checkout(i)
+                    });
+                    cx.notify();
+                }));
+                tracks = tracks.child(lane.flex_none());
             }
+            body = body.child(tracks);
         }
-        page = page.child(body);
-        page
+        if n > 0 {
+            body = body.child(section("Needs you"));
+            for (i, (name, reason)) in data.decisions.iter().enumerate() {
+                body = body.child(
+                    row()
+                        .id(("decision", i))
+                        .gap_4()
+                        .flex_none()
+                        .py_2()
+                        .cursor_pointer()
+                        .border_b_1()
+                        .border_color(rgb(RULE))
+                        .hover(|d| d.bg(rgb(0xe4ddca)))
+                        .child(label(format!("{:02}", i + 1), RUST))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .flex_1()
+                                .min_w_0()
+                                .child(reason.clone()),
+                        )
+                        .child(label(name.clone(), MUTED).w(relative(0.30)))
+                        .child(label("INSPECT  →", RUST))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.brief.select(Focus::Decision(i));
+                            cx.notify();
+                        })),
+                );
+            }
+        } else if partial {
+            body = body.child(label("DECISION COVERAGE INCOMPLETE", RUST).flex_none());
+        }
+        col().flex_1().min_h_0().child(header.mx_8()).child(body)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Tab;
+
+    #[test]
+    fn a_blocker_marks_only_its_checkout_even_without_individual_gates() {
+        use super::{Brief, Repo, Station, track};
+        let mut b = Brief::default();
+        let repo = Repo {
+            name: "one".into(),
+            branch: "topic".into(),
+            proof: "proven".into(),
+            ..Default::default()
+        };
+        b.blocked.push("two / topic: blocking review".into());
+        b.blocked.push("one / topic-b: waiting for approval".into());
+        assert!(!track(&b, &repo, true).1);
+        b.blocked
+            .push("one / topic: 2 commits behind the fetched base".into());
+        assert!(track(&b, &repo, false).1);
+        b.blocked[2] = "one / topic: blocking review · waiting for approval".into();
+        let (gates, blocked) = track(&b, &repo, true);
+        assert!(blocked);
+        assert_eq!(gates[1], Station::Hold("Blocking"));
+        assert_eq!(gates[2], Station::Hold("Needs you"));
+    }
+
+    #[test]
+    fn a_passed_check_does_not_clear_a_stale_approval_or_unknown_review() {
+        use super::{Station::*, stations};
+        let mut r = crate::brief::Repo {
+            proof: "proven".into(),
+            approval: "stale".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            stations(&r, false),
+            [Pass("Passed"), Unknown("Unknown"), Hold("Stale")]
+        );
+        r.approval.clear();
+        assert_eq!(
+            stations(&r, true),
+            [Pass("Passed"), Unknown("Not saved"), Unknown("Not saved")]
+        );
+        r.proof = "failed".into();
+        assert_eq!(stations(&r, true)[0], Hold("Failed"));
+    }
 
     #[test]
     fn follow_the_merged_tip_only_in_the_right_checkout() {

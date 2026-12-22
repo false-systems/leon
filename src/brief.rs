@@ -19,6 +19,8 @@ pub struct Repo {
     pub name: String,
     pub branch: String,
     pub proof: String,
+    pub review: String,
+    pub approval: String,
     pub changes: Vec<Change>,
 }
 
@@ -242,6 +244,23 @@ impl Brief {
                 repo.proof = proof.into();
             }
             let distance = row["ahead"].as_u64().zip(row["behind"].as_u64());
+            if current {
+                if matches!(distance, Some((1.., 0))) {
+                    repo.review = match (review, row["land"]["needs"]["review"].as_bool()) {
+                        ("none" | "stale" | "no-evidence", Some(true)) => "needed",
+                        ("none" | "stale" | "no-evidence", Some(false)) => "not-needed",
+                        _ => review,
+                    }
+                    .into();
+                    repo.approval = approval.into();
+                } else if distance == Some((0, 0)) {
+                    repo.review = "at-base".into();
+                    repo.approval = "at-base".into();
+                }
+                if review == "blocking" {
+                    repo.review = review.into();
+                }
+            }
             if distance.is_none() {
                 self.warnings
                     .push(format!("{label}: distance to base unknown"));
@@ -384,6 +403,7 @@ mod tests {
         ]}));
         assert!(b.blocked.is_empty() && b.decisions.is_empty());
         assert!(repo.proof.is_empty() && !b.warnings.is_empty());
+        assert!(repo.review.is_empty() && repo.approval.is_empty());
     }
 
     #[test]
@@ -398,6 +418,7 @@ mod tests {
         let older = json!({"branch":"old","current":false,"commit":"aaa","proof":"failed",
             "review":"none","ahead":2,"behind":3,"land":{"approval":"behind"}});
         b.status(&mut repo, &json!({"warnings":[],"branches":[older,active]}));
+        assert_eq!((&*repo.review, &*repo.approval), ("look", "needed"));
         assert_eq!(b.decisions.len(), 1);
         assert!(b.decisions[0].0.contains("feature"));
         assert_eq!(b.blocked.len(), 1);

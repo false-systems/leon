@@ -25,12 +25,21 @@ An installed Leon.app opens the same view from Finder.
 checkout, local `sykli status --json` against the last fetched base, and the
 machine-wide `ohjaa review --list --json` queue. Refresh to take another
 snapshot. Nothing is fetched or approved. A missing tool or incomplete report
-is a coverage gap, not an empty queue. Other local branches and warnings are
-under **Source notes**. The report identifies the machine observed, not the
+is a coverage gap, not an empty queue. Open **Show notes** or **Branches &
+notes** for other local branches and warnings. The report identifies the machine observed, not the
 computer on which a commit was authored.
+
+Each track is a checkout, not a claim that separate repositories share a task.
+Select it for the last three changes. A check mark is a reported pass, a
+pause is a hold and a hollow circle means missing evidence. The striped
+section begins at the first hold. When every checkout is at its fetched
+base, revision and commit time replace the inapplicable review and approval
+columns. **Inspect decision** shows where to act, not an approval button.
 
 **Open Linux report…** reads a file copied from your second laptop, not
 its live state. The saved briefing shows the reported host and UTC time.
+The report keeps blockers and decisions. Review and approval stops without
+a recorded hold show **Not saved**, never an inferred pass.
 **This Mac** returns to the local reports. No automatic transfer or database
 import. Timeline, Knowledge and the other tabs always describe the Mac.
 See [Linux instructions](linux/README.md).

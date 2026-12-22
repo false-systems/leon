@@ -51,7 +51,7 @@ fn parse(v: &Value) -> Option<Laptop> {
             branch: r["branch"].as_str()?.into(),
             proof: r["proof"].as_str()?.into(),
             status_known: r["status_known"].as_bool()?,
-            changes: vec![],
+            ..Default::default()
         };
         for c in r["changes"].as_array()? {
             repo.changes.push(Change {

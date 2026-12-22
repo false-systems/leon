@@ -400,7 +400,7 @@ impl Leon {
                     .text_size(px(34.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK))
-                    .child("Leon"),
+                    .child("LEON"),
             );
         for (id, name, tab) in [
             ("briefing", "BRIEFING", Tab::Briefing),
