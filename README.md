@@ -29,12 +29,23 @@ It can't see unwrapped agents. An open session can be idle.
 Use `toimija intent "Fix the failing login test"` inside a session to update
 its task. Without intent Leon falls back to the role, name or branch.
 
-Progress shows a running development tool (sampled from local process
-names and parent IDs, not arguments), or the last recorded step with that
-session ID. A tool that disappears is marked last seen, not passed.
-With neither, a Git tip committed since launch in a selected,
-explicitly scoped checkout is labeled **In scope**, not attributed to the
-agent. Heartbeats aren't steps. These reports stay in memory, not SQLite.
+Read the line from **Start** through the declared task to the latest step.
+It shows up to four recent observations in order, not required stages or
+a percentage. A failed check followed by a passing retry gets two stops.
+A cross marks results worth attention. A dashed section indicates missing
+or omitted steps, or context rather than a session link. An ellipsis after
+the task means the line is showing only recent steps.
+
+Leon samples development tools by process name and parent ID, never by
+command arguments. Seeing a tool isn't a result. Only events with this
+session ID put checks, reviews and commit links on its line. A Git tip
+in a selected, explicitly scoped checkout can appear as **In scope**
+without attribution to the agent. A heartbeat isn't a step. Changing
+the task while Leon is watching resets its progress at the marker timestamp
+(or the observation time if unavailable). A heartbeat can advance that
+timestamp before the change is seen. The route lives
+only in memory; reopening Leon cannot recover earlier samples or detect
+when a task changed before it started watching.
 **History** opens the earlier views. Use **Now** or L to return.
 
 **Express** shows a graph. Read left to right: recent change → repository

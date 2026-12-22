@@ -1,5 +1,6 @@
 //! Display-only projection of Toimija's open sessions, not a second event store.
 use super::*;
+mod route;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,11 @@ struct Worker {
     state: &'static str,
     pid: Option<u32>,
     running: Option<&'static str>,
-    observed: Option<(i64, &'static str)>,
+    samples: Vec<(i64, &'static str)>,
+    task_since: i64,
+    marker_at: Option<i64>,
+    line_no: usize,
+    declared: bool,
     roots: BTreeSet<PathBuf>,
     nearby: Option<(i64, String, String)>,
 }
@@ -88,7 +93,11 @@ impl Worker {
         Some(Self {
             pid: v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()),
             running: None,
-            observed: None,
+            samples: vec![],
+            line_no: 0,
+            task_since: v["started_at"].as_i64()?,
+            marker_at: v["last_seen_at"].as_i64(),
+            declared: v["intent"].as_str().is_some_and(|s| !s.trim().is_empty()),
             roots,
             nearby: None,
             agent: line(agent),
@@ -104,14 +113,50 @@ impl Board {
     // A tool that disappeared may have failed. Remember the observation,
     // never turn it into a result or keep it once the session disappears.
     pub(super) fn observe(&mut self, previous: Option<&Self>, now: i64) {
+        let mut occupied: BTreeSet<_> = previous
+            .into_iter()
+            .flat_map(|b| &b.rows)
+            .filter(|(id, w)| {
+                self.rows
+                    .get(*id)
+                    .is_some_and(|other| w.started == other.started)
+            })
+            .map(|(_, w)| w.line_no)
+            .collect();
         for (id, worker) in &mut self.rows {
-            worker.observed = worker.running.map(|step| (now, step)).or_else(|| {
-                previous?
-                    .rows
-                    .get(id)
-                    .filter(|old| old.started == worker.started && old.task == worker.task)?
-                    .observed
-            });
+            if let Some(old) = previous
+                .and_then(|b| b.rows.get(id))
+                .filter(|old| old.started == worker.started)
+            {
+                worker.line_no = old.line_no;
+                if old.task != worker.task || old.declared != worker.declared {
+                    // Toimija stamps the marker when declaring intent. Only
+                    // consult it on a change; ordinary heartbeats aren't steps.
+                    worker.task_since = worker
+                        .marker_at
+                        .filter(|&t| t >= old.task_since && t <= now)
+                        .unwrap_or(now);
+                } else {
+                    worker.task_since = old.task_since;
+                    worker.samples = old.samples.clone();
+                    if old.running == worker.running
+                        && worker.running.is_some()
+                        && let Some(s) = worker.samples.last_mut()
+                    {
+                        s.0 = now;
+                        continue;
+                    }
+                }
+            } else {
+                worker.line_no = (0..).find(|n| !occupied.contains(n)).unwrap();
+                occupied.insert(worker.line_no);
+            }
+            if let Some(tool) = worker.running {
+                worker.samples.push((now, tool));
+                if worker.samples.len() > route::LIMIT + 1 {
+                    worker.samples.remove(0);
+                }
+            }
         }
     }
 
@@ -302,36 +347,12 @@ impl Board {
     }
 }
 
-fn latest<'a>(data: &'a Snapshot, id: &str, started: i64) -> Option<&'a Event> {
-    data.events
-        .iter()
-        .find(|e| e.operation == id && e.at.timestamp() >= started && e.kind != "work.started")
-}
-
 impl Leon {
     pub(super) fn live(&self, cx: &mut Context<Self>) -> Div {
-        let header = row()
-            .mx_8()
-            .py_5()
-            .flex_none()
-            .child(div().size(px(14.)).rounded_full().bg(rgb(0xd64016)))
-            .child(
-                div()
-                    .ml_3()
-                    .font_family("Futura")
-                    .text_size(px(34.))
-                    .child("L E O N"),
-            )
-            .child(
-                div()
-                    .ml_5()
-                    .child(label("NOW   /   WORKSPACE & SELECTED CHECKOUTS", MUTED)),
-            )
-            .child(div().flex_1())
-            .child(button("history", "HISTORY  →", false, cx, |v| {
-                v.switch(Tab::Briefing)
-            }));
-        let mut page = col().size_full().child(header);
+        let mut page = col()
+            .size_full()
+            .bg(rgb(route::STOCK))
+            .child(route::header(cx));
         let Some(board) = &self.board else {
             return page.child(div().mx_8().child(title("Reading open sessions…")));
         };
@@ -341,16 +362,7 @@ impl Leon {
             .min_h_0()
             .id("live")
             .overflow_y_scroll();
-        let columns = row()
-            .mx_8()
-            .px_5()
-            .h(px(38.))
-            .flex_none()
-            .bg(rgb(INK))
-            .child(div().w(relative(0.20)).child(label("AGENT", SLEEVE)))
-            .child(div().w(relative(0.45)).child(label("TASK", SLEEVE)))
-            .child(label("PROGRESS", SLEEVE));
-        page = page.child(columns);
+        page = page.child(route::headings());
         if board.rows.is_empty() {
             let empty = if board.gaps.is_empty() {
                 "No open Toimija sessions in the selected checkouts or outside repositories."
@@ -363,97 +375,7 @@ impl Leon {
         let mut rows: Vec<_> = board.rows.iter().collect();
         rows.sort_by_key(|(_, w)| (w.state != "Open", std::cmp::Reverse(w.started)));
         for (id, w) in rows {
-            let result = latest(&self.data, id, w.started);
-            let who = format!(
-                "{} · started {}",
-                w.state,
-                ago(now.saturating_sub(w.started))
-            );
-            let (step, status) = if let Some(e) = result {
-                let step = if e.kind == "session.traced" {
-                    self.data.subjects.get(e).map_or_else(
-                        || "Linked to a commit".into(),
-                        |s| format!("Linked commit: {s}"),
-                    )
-                } else {
-                    e.headline()
-                };
-                (
-                    step,
-                    format!("{} · {}", e.repo, ago(now - e.at.timestamp())),
-                )
-            } else if let Some((at, repo, subject)) = &w.nearby {
-                (
-                    format!("In scope: {subject}"),
-                    format!("{repo} commit · {}", ago(now.saturating_sub(*at))),
-                )
-            } else {
-                ("No step reported".into(), String::new())
-            };
-            let (step, status) = match (w.running, w.observed) {
-                (Some(tool), _) if result.is_some() => {
-                    (tool.to_owned(), format!("Last: {step} · {status}"))
-                }
-                (Some(tool), _) => (tool.to_owned(), "Running now".into()),
-                (None, Some((at, tool)))
-                    if result.is_none_or(|e| at > e.at.timestamp())
-                        && (result.is_some()
-                            || w.nearby.as_ref().is_none_or(|(t, _, _)| at > *t)) =>
-                {
-                    let mut note = format!("Last seen {}", ago(now - at));
-                    if result.is_some() {
-                        note.push_str(&format!(" · {step} · {status}"));
-                    }
-                    (format!("Last: {tool}"), note)
-                }
-                _ => (step, status),
-            };
-            let color = if w.running.is_some() {
-                0x335743
-            } else if result.is_some_and(Event::problem) {
-                RUST
-            } else {
-                INK
-            };
-            let text = |s: String| {
-                div()
-                    .text_size(px(21.))
-                    .line_height(px(27.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(s)
-            };
-            list = list.child(
-                row()
-                    .px_5()
-                    .py_6()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(rgb(RULE))
-                    .child(
-                        col()
-                            .w(relative(0.20))
-                            .pr_5()
-                            .gap_2()
-                            .child(text(w.agent.clone()))
-                            .child(label(who, MUTED)),
-                    )
-                    .child(
-                        col()
-                            .w(relative(0.45))
-                            .pr_6()
-                            .gap_2()
-                            .child(text(w.task.clone()))
-                            .child(label(w.place.clone(), MUTED)),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(text(step).text_color(rgb(color)))
-                            .child(label(status, MUTED)),
-                    ),
-            );
+            list = list.child(route::lane(w, id, &self.data, now));
         }
         for gap in &board.gaps {
             list = list.child(div().py_2().child(label(gap.clone(), RUST)));
@@ -487,7 +409,7 @@ fn ago(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, Event, Path, Snapshot, Value, latest};
+    use super::{Board, Event, Path, Snapshot, Value, route};
     use serde_json::json;
 
     fn session(id: &str, pid: u32) -> Value {
@@ -558,9 +480,72 @@ mod tests {
         );
         next.observe(Some(&board), 160);
         assert_eq!(next.rows["b"].running, None);
-        assert_eq!(next.rows["b"].observed, Some((150, "Running Cargo")));
-        assert_eq!(next.rows["c"].observed, None);
+        assert_eq!(next.rows["b"].samples, [(150, "Running Cargo")]);
+        assert!(next.rows["c"].samples.is_empty());
         assert!(!next.rows.contains_key("a"));
+    }
+
+    #[test]
+    fn a_check_between_the_intent_update_and_next_poll_stays_visible() {
+        let mut a = session("a", 10);
+        let mut before = Board::default();
+        before.ingest("demo", &json!({"sessions":[a]}), false);
+        before.observe(None, 120);
+        a["intent"] = json!("Next fix");
+        a["last_seen_at"] = json!(122);
+        let mut after = Board::default();
+        after.ingest("demo", &json!({"sessions":[a]}), false);
+        after.observe(Some(&before), 125);
+        let records = Snapshot {
+            events: [124, 121]
+                .map(|t| Event {
+                    at: chrono::DateTime::from_timestamp(t, 0).unwrap(),
+                    operation: "a".into(),
+                    kind: "check.finished".into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(route::steps(&after.rows["a"],"a",&records).as_slice(),[route::Step::Record(e)] if e.at.timestamp()==124)
+        );
+    }
+
+    #[test]
+    fn route_follows_retries_and_resets_when_the_task_changes() {
+        let scan = |previous: Option<&Board>, task: &str, tool, at| {
+            let mut board = Board::default();
+            let mut s = session("a", 10);
+            s["intent"] = json!(task);
+            board.ingest("demo", &json!({"sessions":[s]}), false);
+            board.rows.get_mut("a").unwrap().running = tool;
+            board.observe(previous, at);
+            board
+        };
+        let start = scan(None, "Fix tests", Some("Compiling"), 115);
+        let same = scan(Some(&start), "Fix tests", Some("Compiling"), 120);
+        assert_eq!(same.rows["a"].samples, [(120, "Compiling")]);
+        let pause = scan(Some(&same), "Fix tests", None, 125);
+        let retry = scan(Some(&pause), "Fix tests", Some("Compiling"), 130);
+        let after = scan(Some(&retry), "Fix tests", None, 140);
+        let result = |at, status: &str| Event {
+            operation: "a".into(),
+            kind: "check.finished".into(),
+            at: chrono::DateTime::from_timestamp(at, 0).unwrap(),
+            status: status.into(),
+            ..Default::default()
+        };
+        let data = Snapshot {
+            events: vec![result(140, "passed"), result(121, "failed")],
+            ..Default::default()
+        };
+        let stops = route::steps(&after.rows["a"], "a", &data);
+        assert!(
+            matches!(stops.as_slice(),[route::Step::Tool(_,120,false),route::Step::Record(e),route::Step::Tool(_,130,false),route::Step::Record(f)] if e.status=="failed" && f.status=="passed")
+        );
+        let new = scan(Some(&after), "Write docs", None, 145);
+        assert!(route::steps(&new.rows["a"], "a", &data).is_empty());
     }
 
     #[test]
@@ -586,7 +571,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(latest(&data, "a", 100), Some(&event));
-        assert_eq!(latest(&data, "a", 111), None);
+        let mut worker = super::Worker::parse(&session("a", 10), "demo").unwrap();
+        assert_eq!(route::steps(&worker, "a", &data).len(), 1);
+        worker.task_since = 111;
+        assert!(route::steps(&worker, "a", &data).is_empty());
     }
 }

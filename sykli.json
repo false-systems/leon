@@ -38,6 +38,7 @@
         "src/ui/briefing/rail.rs",
         "src/ui/briefing/records.rs",
         "src/ui/live.rs",
+        "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -82,6 +83,7 @@
         "src/ui/briefing/rail.rs",
         "src/ui/briefing/records.rs",
         "src/ui/live.rs",
+        "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -124,6 +126,7 @@
         "src/ui/briefing/rail.rs",
         "src/ui/briefing/records.rs",
         "src/ui/live.rs",
+        "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -168,6 +171,7 @@
         "src/ui/briefing/rail.rs",
         "src/ui/briefing/records.rs",
         "src/ui/live.rs",
+        "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -212,6 +216,7 @@
         "src/ui/briefing/rail.rs",
         "src/ui/briefing/records.rs",
         "src/ui/live.rs",
+        "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
