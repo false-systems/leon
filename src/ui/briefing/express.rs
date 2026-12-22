@@ -236,8 +236,18 @@ fn by_work(data: &Brief, events: &[Event], local: Option<&Snapshot>) -> Vec<Task
                     .map(|j| (i, j))
             });
             let mut item = if let Some((i, j)) = revision {
-                covered.insert((i, j));
-                text.get_or_insert_with(|| heading(&data.repos[i].changes[j]));
+                let change = &data.repos[i].changes[j];
+                // The work inspector only lists tagged events. Keep the
+                // checkout inspector if it has additional evidence.
+                if !local.is_some_and(|s| {
+                    records::Records::read(s, &row.repo, change)
+                        .rows
+                        .iter()
+                        .any(|(e, _)| e.work != first.work)
+                }) {
+                    covered.insert((i, j));
+                }
+                text.get_or_insert_with(|| heading(change));
                 leg(data, i, j)
             } else {
                 let why = match recent.status.as_str() {
@@ -330,6 +340,13 @@ fn by_work(data: &Brief, events: &[Event], local: Option<&Snapshot>) -> Vec<Task
     for mut task in graph(data) {
         task.legs
             .retain(|l| l.checkout.is_none_or(|key| !covered.contains(&key)));
+        if let [leg] = task.legs.as_slice()
+            && let Some((i, j)) = leg.checkout
+            && let Some(change) = data.repos[i].changes.get(j)
+            && j != 0
+        {
+            task.text = change.subject.clone();
+        }
         if !task.legs.is_empty() {
             tasks.push(task);
         }
@@ -1053,6 +1070,58 @@ mod tests {
         assert_eq!(r.result("review.verdict"), "—");
         assert_eq!(r.rows.len(), 1);
     }
+    #[test]
+    fn checkout_keeps_untagged_file_evidence_separate_from_declared_work() {
+        let b = Brief {
+            repos: vec![repo("a", "team/fix")],
+            ..Default::default()
+        };
+        let mut history = super::Snapshot::default();
+        history.events.push(super::Event {
+            repo: "a".into(),
+            commit: "tip".into(),
+            work: "wid.0123456789abcdef0123456789abcdef".into(),
+            ..Default::default()
+        });
+        history.events.push(super::Event {
+            repo: "a".into(),
+            tree: "tree".into(),
+            kind: "check.finished".into(),
+            status: "failed".into(),
+            ..Default::default()
+        });
+        let tasks = super::by_work(&b, &history.events, Some(&history));
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[1].work.is_none());
+        assert_eq!(tasks[1].legs[0].checkout, Some((0, 0)));
+        let change = &b.repos[0].changes[0];
+        let records = super::records::Records::read(&history, "a", change);
+        assert_eq!(records.result("check.finished"), "Failed");
+    }
+
+    #[test]
+    fn remaining_earlier_merge_has_its_own_subject_when_the_tip_is_covered() {
+        let mut other = repo("b", "team/new");
+        other.changes.extend(repo("b", "team/fix").changes);
+        other.changes[1].subject = "#99 · repair cache".into();
+        let b = Brief {
+            repos: vec![repo("a", "team/fix"), other],
+            ..Default::default()
+        };
+        let event = super::Event {
+            repo: "a".into(),
+            commit: "tip".into(),
+            work: "wid.0123456789abcdef0123456789abcdef".into(),
+            ..Default::default()
+        };
+        let tasks = super::by_work(&b, &[event], None);
+        let earlier = tasks
+            .iter()
+            .find(|t| t.legs[0].checkout == Some((1, 1)))
+            .unwrap();
+        assert_eq!(earlier.text, "#99 · repair cache");
+    }
+
     #[test]
     fn exact_source_connects_only_real_matches_and_limits_failures_to_the_tip() {
         let mut b = Brief::default();

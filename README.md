@@ -46,7 +46,9 @@ ID on both machines; only the selected machine's results are displayed.
 If that ID is already in the Mac's history, its local title can label the
 saved row. No copy or sync of local titles. Untagged history is not assigned an ID.
 
-Each checkout also contributes its tip. A Git merge naming the same owner and branch
+Each checkout also contributes its tip unless a work row already shows it
+and covers all its local records. Extra evidence stays on the checkout row,
+separate from the named task. A Git merge naming the same owner and branch
 can also bring in the newest matching merge from another checkout's last three
 commits. This is a shared name, not proof of shared intent or causation.
 
@@ -92,7 +94,7 @@ Click **Events** to open a matching commit, merged branch tip or identical
 file snapshot in that repository.
 
 The left column follows retained events, newest first. **Work** shows events
-with an operation ID, **Signals** shows recorded failures, partial checks and
+with an operation or work ID, **Signals** shows recorded failures, partial checks and
 reviews worth a look. These are historical observations, not live process liveness,
 outstanding approvals or the current verdict on a branch.
 
@@ -101,7 +103,8 @@ in time order with the reason for each link. Click one to follow it, or
 choose **Map** to see the diagram. Local Git commit subjects (up to 240
 characters) are searchable. A matched file snapshot is not a commit claim.
 Solid links show a recorded parent or child. Dashed links show only a shared
-commit, tree, operation, session or knowledge topic within one store.
+commit, tree, operation, session or knowledge topic within one store, or
+an explicit shared work ID, which can span stores.
 A trace needs a unique run, its named check, and that check's work start.
 The history cursor hides later events; it cannot recover evicted records.
 Missing or ambiguous links leave the events visible with a coverage warning.
