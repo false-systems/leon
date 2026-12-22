@@ -77,6 +77,14 @@ struct Leon<F = FocusHandle> {
 }
 
 impl<F> Leon<F> {
+    // Missing relationships affect connection counts, not the number of records read.
+    fn partial_list(&self) -> bool {
+        match &self.repo {
+            Some(repo) => self.data.incomplete.contains(repo),
+            None => !self.data.incomplete.is_empty(),
+        }
+    }
+
     fn partial_links(&self) -> bool {
         !self.warnings.is_empty()
             && self.selected.is_some_and(|i| {
@@ -377,7 +385,7 @@ impl Leon {
             list = list.child(
                 div()
                     .p_4()
-                    .child(if self.warnings.is_empty() {
+                    .child(if !self.partial_list() {
                         "No matching events"
                     } else {
                         "No matching records available. Check partial coverage."
@@ -389,12 +397,12 @@ impl Leon {
             format!("{}▏", self.query)
         } else if !self.query.is_empty() {
             self.query.clone()
-        } else if visible.is_empty() && !self.warnings.is_empty() {
+        } else if visible.is_empty() && self.partial_list() {
             "01  /  PARTIAL   ·   UTC".into()
         } else {
             format!(
                 "01  /  {}{} EVENTS   ·   UTC",
-                if self.warnings.is_empty() { "" } else { "≥ " },
+                if self.partial_list() { "≥ " } else { "" },
                 visible.len()
             )
         };
@@ -882,9 +890,11 @@ mod tests {
         v.refresh(v.data.clone());
         assert_eq!(v.warnings.len(), 1);
         assert!(!v.neighbors(3).contains(&(2, Link::Parent)));
+        assert!(v.partial_links());
         v.history(true);
         assert_eq!(v.cutoff, Some(now));
         assert!(v.neighbors(3).contains(&(2, Link::Parent)));
+        assert!(!v.partial_links());
         assert!(v.warnings.is_empty());
         v.history(false);
         assert_eq!(v.warnings.len(), 1);
@@ -907,6 +917,11 @@ mod tests {
         v.data.gaps.push("beta: missing file".into());
         v.refresh(v.data.clone());
         assert_eq!(v.connection_title(2), "2 CONNECTIONS");
+        assert!(v.partial_list());
+        v.repo = Some("alpha".into());
+        assert!(!v.partial_list());
+        v.repo = Some("beta".into());
+        assert!(v.partial_list());
     }
 
     #[test]
