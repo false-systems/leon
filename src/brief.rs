@@ -15,10 +15,10 @@ pub struct Brief {
 
 #[derive(Default)]
 pub struct Repo {
+    pub status_known: bool,
     pub name: String,
     pub branch: String,
     pub proof: String,
-    pub commit: String,
     pub changes: Vec<Change>,
 }
 
@@ -70,15 +70,13 @@ impl Brief {
                 name: name.clone(),
                 ..Repo::default()
             };
-            if let Some(report) = brief.json(
+            let report = brief.json(
                 path,
                 name,
                 "sykli",
                 &["status", "--json"],
                 "sykli-branch-status.v1",
-            ) {
-                brief.status(&mut repo, &report);
-            }
+            );
             let history = local("git", path)
                 .args([
                     "--no-replace-objects",
@@ -109,29 +107,26 @@ impl Brief {
                 brief
                     .warnings
                     .push(format!("{name}: recent Git history unavailable"));
-            } else if repo.changes[0].id != repo.commit && !repo.commit.is_empty() {
-                brief.warnings.push(format!(
-                    "{name}: checkout changed during refresh. Refresh again."
-                ));
-                repo.proof.clear();
-                repo.branch.clear();
+            }
+            if let Some(report) = report {
+                brief.status(&mut repo, &report);
             }
             brief.repos.push(repo);
         }
-        if let Some((_, path)) = paths.first() {
-            if let Some(report) = brief.json(
-                path,
-                "Ohjaa",
-                "ohjaa",
-                &["review", "--list", "--json"],
-                "ohjaa-pending.v1",
-            ) {
-                brief.pending(&report);
-            }
-        } else {
+        if paths.is_empty() {
             brief
                 .warnings
-                .push("No readable checkout. Branches and decisions unavailable.".into());
+                .push("No readable checkout. Branch status unavailable.".into());
+        }
+        // The waiting list belongs to the machine, not any one worktree.
+        if let Some(report) = brief.json(
+            Path::new("/"),
+            "Ohjaa",
+            "ohjaa",
+            &["review", "--list", "--json"],
+            "ohjaa-pending.v1",
+        ) {
+            brief.pending(&report);
         }
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
         brief.stamp = at.format("%d %b  %H:%M:%S UTC").to_string();
@@ -234,9 +229,15 @@ impl Brief {
             let review = row["review"].as_str().unwrap_or("unknown");
             let approval = row["land"]["approval"].as_str().unwrap_or("unknown");
             let label = format!("{name} / {branch}");
+            let warnings_before = self.warnings.len();
             if current {
+                if repo.changes.first().is_some_and(|head| head.id != commit) {
+                    self.warnings.push(format!(
+                        "{name}: checkout changed during refresh. Refresh again."
+                    ));
+                    continue;
+                }
                 repo.branch = branch.into();
-                repo.commit = commit.into();
                 repo.proof = proof.into();
             }
             let distance = row["ahead"].as_u64().zip(row["behind"].as_u64());
@@ -261,6 +262,9 @@ impl Brief {
                 "proven" => (),
                 _ => self.warnings.push(format!("{label}: proof unavailable")),
             }
+            if review == "blocking" {
+                reasons.push("blocking review".into());
+            }
             if matches!(distance, Some((1.., 0))) {
                 let required = row["land"]["needs"]["review"].as_bool();
                 if required.is_none() {
@@ -268,7 +272,7 @@ impl Brief {
                         .push(format!("{label}: review requirement unknown"));
                 }
                 match review {
-                    "blocking" => reasons.push("blocking review".into()),
+                    "blocking" => (),
                     "none" | "stale" | "no-evidence" if required == Some(true) => {
                         reasons.push("needs a current review".into())
                     }
@@ -297,6 +301,9 @@ impl Brief {
                         .push(format!("{label}: approval status unknown")),
                 }
             }
+            if current {
+                repo.status_known = self.warnings.len() == warnings_before;
+            }
             if !reasons.is_empty() {
                 let list = if current {
                     &mut self.blocked
@@ -317,6 +324,42 @@ impl Brief {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn proven_does_not_replace_an_unknown_base() {
+        let mut b = Brief::default();
+        let mut repo = Repo::default();
+        b.status(&mut repo, &json!({"warnings":[],"branches":[
+            {"current":true,"branch":"topic","commit":"aaa","proof":"proven","review":"none","ahead":null,"behind":null}
+        ]}));
+        assert!(!repo.status_known);
+        assert!(b.decisions.is_empty());
+        assert!(!b.warnings.is_empty());
+    }
+
+    #[test]
+    fn blocking_review_survives_unknown_distance() {
+        let mut b = Brief::default();
+        b.status(&mut Repo::default(), &json!({"warnings":[],"branches":[
+            {"current":true,"branch":"topic","commit":"aaa","proof":"proven","review":"blocking"}
+        ]}));
+        assert!(b.blocked.iter().any(|s| s.contains("blocking review")));
+    }
+
+    #[test]
+    fn changed_checkout_discards_the_old_decision_and_blocker() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            changes: vec![Change::parse("1\0new\0\0change").unwrap()],
+            ..Default::default()
+        };
+        b.status(&mut repo, &json!({"warnings":[],"branches":[
+            {"current":true,"branch":"topic","commit":"old","proof":"failed","review":"blocking","ahead":1,"behind":0,
+             "land":{"approval":"needed","needs":{"review":true}}}
+        ]}));
+        assert!(b.blocked.is_empty() && b.decisions.is_empty());
+        assert!(repo.proof.is_empty() && !b.warnings.is_empty());
+    }
 
     #[test]
     fn current_work_and_other_branches_stay_separate() {

@@ -94,7 +94,7 @@ impl Leon {
                     .gap_1()
                     .child(label(
                         format!(
-                            "THIS MAC    /    {}    /    {}",
+                            "THIS MAC ONLY    /    {}    /    {}",
                             data.stamp,
                             if partial {
                                 "PARTIAL  ·  SEE SOURCE NOTES"
@@ -118,7 +118,8 @@ impl Leon {
             .min_w_0()
             .gap_3()
             .child(section("What changed"))
-            .child(label("LATEST 3 COMMITS PER CHECKOUT   /   UTC", MUTED));
+            .child(label("LATEST 3 COMMITS PER CHECKOUT   /   UTC", MUTED))
+            .child(div().text_color(rgb(MUTED)).child("Git can include changes from either laptop. Linux-only work and decisions are not visible here."));
         for (i, repo) in data.repos.iter().enumerate() {
             let status = if repo.proof.is_empty() {
                 "unknown"
@@ -189,13 +190,8 @@ impl Leon {
         if data.blocked.is_empty() {
             next = next.child(title(
                 if data.repos.is_empty()
-                    || data.repos.iter().any(|r| {
-                        r.branch.is_empty()
-                            || !matches!(
-                                r.proof.as_str(),
-                                "proven" | "failed" | "none" | "pending" | "conflict"
-                            )
-                    })
+                    || data.repos.iter().any(|r| !r.status_known)
+                    || !self.data.incomplete.is_empty()
                 {
                     "Checked-out branch status incomplete"
                 } else {
