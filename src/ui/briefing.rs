@@ -87,6 +87,20 @@ pub(super) struct State {
 }
 
 impl State {
+    fn finish_import(&mut self, result: Result<crate::linux::Laptop, String>) {
+        match result {
+            Ok(laptop) => {
+                self.error = None;
+                self.laptop = Some(laptop);
+                self.show_linux = true;
+                self.reset();
+            }
+            Err(msg) => {
+                self.scroll.set_offset(Point::default());
+                self.error = Some(msg);
+            }
+        }
+    }
     fn select(&mut self, focus: Focus) {
         self.focus = focus;
         self.details = false;
@@ -151,15 +165,7 @@ impl Leon {
                 _ => Err("Could not open the selected file.".into()),
             };
             let _ = weak.update(cx, |v, cx| {
-                match result {
-                    Ok(laptop) => {
-                        v.brief.error = None;
-                        v.brief.laptop = Some(laptop);
-                        v.brief.show_linux = true;
-                        v.brief.reset();
-                    }
-                    Err(msg) => v.brief.error = Some(msg),
-                }
+                v.brief.finish_import(result);
                 cx.notify();
             });
         })
@@ -349,9 +355,11 @@ impl Leon {
             .gap_2();
         if let Some(msg) = &self.brief.error {
             body = body.child(
-                title(format!("Linux report not loaded: {msg}"))
-                    .text_color(rgb(RUST))
-                    .flex_none(),
+                title(format!(
+                    "Linux report not loaded: {msg} Displayed report unchanged."
+                ))
+                .text_color(rgb(RUST))
+                .flex_none(),
             );
         }
         if self.brief.details {
@@ -630,6 +638,22 @@ impl Leon {
 #[cfg(test)]
 mod tests {
     use super::Tab;
+
+    #[test]
+    fn failed_import_reveals_error_above_previous_report() {
+        let mut state = super::State::default();
+        state.finish_import(Ok(crate::linux::Laptop {
+            host: "old".into(),
+            data: Default::default(),
+        }));
+        state
+            .scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-700.)));
+        state.finish_import(Err("invalid file".into()));
+        assert_eq!(state.scroll.offset(), gpui::Point::default());
+        assert_eq!(state.error.as_deref(), Some("invalid file"));
+        assert_eq!(state.laptop.unwrap().host, "old");
+    }
 
     #[test]
     fn a_blocker_marks_only_its_checkout_even_without_individual_gates() {
