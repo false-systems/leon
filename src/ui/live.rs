@@ -9,9 +9,23 @@ use std::path::{Path, PathBuf};
 pub(super) struct Board {
     rows: BTreeMap<String, Worker>,
     gaps: BTreeSet<String>,
+    // Missing during an incomplete scan is not evidence that a session ended.
+    // Keep only the task boundary; these sessions are never rendered.
+    missing: BTreeMap<String, Boundary>,
+    partial_scans: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+struct Boundary {
+    source: String,
+    started: i64,
+    task_since: i64,
+    task: String,
+    declared: bool,
 }
 
 struct Worker {
+    source: String,
     agent: String,
     task: String,
     place: String,
@@ -33,6 +47,14 @@ fn line(s: &str) -> String {
 }
 
 impl Worker {
+    // Toimija stamps the marker when declaring intent. Only consult it on
+    // a task change; ordinary heartbeats aren't steps.
+    fn change_time(&self, since: i64, now: i64) -> i64 {
+        self.marker_at
+            .filter(|&t| t >= since && t <= now)
+            .unwrap_or(now)
+    }
+
     fn parse(v: &Value, repo: &str) -> Option<Self> {
         let argv = v["agent"].as_array()?;
         let program = Path::new(argv.first()?.as_str()?).file_name()?.to_str()?;
@@ -101,6 +123,11 @@ impl Worker {
             roots,
             nearby: None,
             agent: line(agent),
+            source: if v["found"] == "scope" {
+                "Workspace".into()
+            } else {
+                repo.into()
+            },
             place,
             task,
             started: v["started_at"].as_i64()?,
@@ -113,6 +140,28 @@ impl Board {
     // A tool that disappeared may have failed. Remember the observation,
     // never turn it into a result or keep it once the session disappears.
     pub(super) fn observe(&mut self, previous: Option<&Self>, now: i64) {
+        if !self.partial_scans.is_empty()
+            && let Some(previous) = previous
+        {
+            self.missing = previous.missing.clone();
+            for (id, w) in &previous.rows {
+                if self.partial_scans.contains(&w.source) && !self.rows.contains_key(id) {
+                    self.missing.insert(
+                        id.clone(),
+                        Boundary {
+                            source: w.source.clone(),
+                            started: w.started,
+                            task_since: w.task_since,
+                            task: w.task.clone(),
+                            declared: w.declared,
+                        },
+                    );
+                }
+            }
+            self.missing.retain(|id, old| {
+                self.partial_scans.contains(&old.source) && !self.rows.contains_key(id)
+            });
+        }
         let mut occupied: BTreeSet<_> = previous
             .into_iter()
             .flat_map(|b| &b.rows)
@@ -130,12 +179,7 @@ impl Board {
             {
                 worker.line_no = old.line_no;
                 if old.task != worker.task || old.declared != worker.declared {
-                    // Toimija stamps the marker when declaring intent. Only
-                    // consult it on a change; ordinary heartbeats aren't steps.
-                    worker.task_since = worker
-                        .marker_at
-                        .filter(|&t| t >= old.task_since && t <= now)
-                        .unwrap_or(now);
+                    worker.task_since = worker.change_time(old.task_since, now);
                 } else {
                     worker.task_since = old.task_since;
                     worker.samples = old.samples.clone();
@@ -150,6 +194,17 @@ impl Board {
             } else {
                 worker.line_no = (0..).find(|n| !occupied.contains(n)).unwrap();
                 occupied.insert(worker.line_no);
+                if let Some(old) = previous
+                    .and_then(|b| b.missing.get(id))
+                    .filter(|old| old.started == worker.started)
+                {
+                    worker.task_since =
+                        if old.task == worker.task && old.declared == worker.declared {
+                            old.task_since
+                        } else {
+                            worker.change_time(old.task_since, now)
+                        };
+                }
             }
             if let Some(tool) = worker.running {
                 worker.samples.push((now, tool));
@@ -162,6 +217,7 @@ impl Board {
 
     fn ingest(&mut self, repo: &str, v: &Value, partial: bool) {
         if partial || v["coverage"]["status"] != "available" {
+            self.partial_scans.insert(repo.into());
             self.gaps.insert(format!("{repo}: partial session list"));
             if let Some(warnings) = v["warnings"].as_array() {
                 for warning in warnings {
@@ -173,6 +229,7 @@ impl Board {
         }
         for list in std::iter::once(&v["sessions"]).chain(v.get("elsewhere")) {
             let Some(rows) = list.as_array() else {
+                self.partial_scans.insert(repo.into());
                 self.gaps.insert(format!("{repo}: unreadable session list"));
                 continue;
             };
@@ -181,6 +238,7 @@ impl Board {
                     v["id"].as_str().filter(|s| !s.is_empty()),
                     Worker::parse(v, repo),
                 ) else {
+                    self.partial_scans.insert(repo.into());
                     self.gaps.insert(format!("{repo}: unreadable session"));
                     continue;
                 };
@@ -206,6 +264,7 @@ impl Board {
                     board.ingest(repo, &v, !out.status.success())
                 }
                 _ => {
+                    board.partial_scans.insert(repo.into());
                     board.gaps.insert(format!("{repo}: sessions unavailable"));
                 }
             }
@@ -546,6 +605,21 @@ mod tests {
         );
         let new = scan(Some(&after), "Write docs", None, 145);
         assert!(route::steps(&new.rows["a"], "a", &data).is_empty());
+        let mut missed = Board::default();
+        missed.ingest("demo", &json!({"sessions":[]}), true);
+        missed.observe(Some(&new), 150);
+        assert!(missed.rows.is_empty());
+        let back = scan(Some(&missed), "Write docs", None, 155);
+        assert!(route::steps(&back.rows["a"], "a", &data).is_empty());
+        let mut unrelated = Board::default();
+        unrelated.ingest(
+            "demo",
+            &json!({"coverage":{"status":"available"},"sessions":[]}),
+            false,
+        );
+        unrelated.ingest("other", &json!({"sessions":[]}), true);
+        unrelated.observe(Some(&missed), 155);
+        assert!(unrelated.missing.is_empty());
     }
 
     #[test]

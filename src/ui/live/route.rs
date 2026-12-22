@@ -331,7 +331,12 @@ pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
     if matches!(latest, Some(Step::Tool(..)))
         && let Some(Step::Record(e)) = stops.iter().rev().find(|s| matches!(s, Step::Record(_)))
     {
-        status.push_str(&format!("  /  {} · {}", e.repo, Step::Record(e).caption()));
+        status.push_str(&format!(
+            "  /  Last: {} · {} · {}",
+            Step::Record(e).caption(),
+            e.repo,
+            ago(now.saturating_sub(e.at.timestamp()))
+        ));
     }
     let age = ago(now.saturating_sub(w.started));
     let who = if w.state == "Open" {
