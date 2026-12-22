@@ -155,6 +155,9 @@ fn later_result<'a>(event: &Event, data: &'a Snapshot) -> Option<&'a Event> {
             && e.at > event.at
             && e.commit == event.commit
             && e.tree == event.tree
+            // Sykli review detail holds the full base revision (see raw.rs).
+            && (event.kind != "review.verdict"
+                || (!event.detail.is_empty() && e.detail == event.detail))
             && (!event.commit.is_empty() || !event.tree.is_empty())
     });
     let first = later.next()?;
@@ -568,6 +571,24 @@ mod tests {
         assert_eq!(later_result(&later, &data), None);
         data.events.insert(5, record(120, "blocked"));
         assert_eq!(later_result(&old, &data), None);
+    }
+
+    #[test]
+    fn a_review_on_a_different_base_is_not_a_retry() {
+        let review = |time, status, base: &str| Event {
+            kind: "review.verdict".into(),
+            detail: format!("Base {base}"),
+            ..record(time, status)
+        };
+        let blocked = review(110, "blocking", "first");
+        let mut data = Snapshot {
+            events: vec![review(130, "fine", "second")],
+            ..Default::default()
+        };
+        assert_eq!(later_result(&blocked, &data), None);
+        let retry = review(120, "look", "first");
+        data.events.push(retry.clone());
+        assert_eq!(later_result(&blocked, &data), Some(&retry));
     }
 
     fn session() -> Board {
