@@ -60,7 +60,7 @@ fn report(data: &Snapshot) -> i32 {
     }
     for name in &data.repos {
         let events: Vec<_> = data.events.iter().filter(|e| e.repo == *name).collect();
-        if data.incomplete.contains(name) {
+        if data.partial_links(name, None) {
             println!("{name}: {}", partial_counts(events.len()));
             continue;
         }

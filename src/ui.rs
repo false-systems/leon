@@ -77,8 +77,16 @@ struct Leon<F = FocusHandle> {
 }
 
 impl<F> Leon<F> {
+    fn partial_links(&self) -> bool {
+        !self.warnings.is_empty()
+            && self.selected.is_some_and(|i| {
+                self.data
+                    .partial_links(&self.data.events[i].repo, self.cutoff)
+            })
+    }
+
     fn connection_title(&self, n: usize) -> String {
-        if !self.warnings.is_empty() {
+        if self.partial_links() {
             return "CONNECTIONS  /  TOTAL UNKNOWN".into();
         }
         format!("{n} CONNECTIONS")
@@ -617,7 +625,7 @@ impl Leon {
         if neighbors.is_empty() {
             area = area.child(
                 label(
-                    if self.warnings.is_empty() {
+                    if !self.partial_links() {
                         "No recorded connections in this window"
                     } else {
                         "Incomplete connection history"
@@ -890,6 +898,15 @@ mod tests {
         changed.events[1].status = "passed".into();
         v.refresh(changed);
         assert_eq!(v.selected, None);
+    }
+
+    #[test]
+    fn unrelated_checkout_does_not_hide_counts() {
+        let mut v = view();
+        v.data.incomplete.insert("beta".into());
+        v.data.gaps.push("beta: missing file".into());
+        v.refresh(v.data.clone());
+        assert_eq!(v.connection_title(2), "2 CONNECTIONS");
     }
 
     #[test]

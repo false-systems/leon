@@ -86,14 +86,26 @@ impl Snapshot {
         cutoff.map_or(0, |t| self.events.partition_point(|e| e.at > t))
     }
 
+    fn link_gap(&self, e: &Event, history: &[Event]) -> bool {
+        let expected = !e.parent.is_empty()
+            || (e.kind == "session.traced"
+                && (!e.run.is_empty() || !e.operation.is_empty() || !e.detail.is_empty()));
+        expected && (self.incomplete.contains(&e.repo) || parent(e, history).is_none())
+    }
+
+    pub fn partial_links(&self, repo: &str, cutoff: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+        let history = &self.events[self.history_start(cutoff)..];
+        self.incomplete.contains(repo)
+            || history
+                .iter()
+                .any(|e| e.repo == repo && self.link_gap(e, history))
+    }
+
     pub fn warnings(&self, cutoff: Option<chrono::DateTime<chrono::Utc>>) -> Vec<String> {
         let mut gaps = self.gaps.clone();
         let history = &self.events[self.history_start(cutoff)..];
         for e in history {
-            let expected = !e.parent.is_empty()
-                || (e.kind == "session.traced"
-                    && (!e.run.is_empty() || !e.operation.is_empty() || !e.detail.is_empty()));
-            if expected && (self.incomplete.contains(&e.repo) || parent(e, history).is_none()) {
+            if self.link_gap(e, history) {
                 gaps.push(format!(
                     "{} · {} UTC: {} link unavailable",
                     e.repo,
