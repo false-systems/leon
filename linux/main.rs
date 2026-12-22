@@ -23,8 +23,18 @@ fn export() -> Result<u8, Box<dyn std::error::Error>> {
         return Ok(0);
     }
     let mut paths = Vec::new();
+    let mut clones = std::collections::HashSet::new();
     for arg in args {
         let path = PathBuf::from(arg).canonicalize()?;
+        let common = local::git_dir(&path)
+            .ok_or_else(|| format!("Not a readable Git checkout: {}", path.display()))?;
+        if !clones.insert(common) {
+            return Err(format!(
+                "Select just one worktree of the same Git clone: {}",
+                path.display()
+            )
+            .into());
+        }
         let name = path
             .file_name()
             .and_then(|s| s.to_str())

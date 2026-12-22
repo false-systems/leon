@@ -21,3 +21,18 @@ pub fn local(name: &str, path: &Path) -> Command {
         .env("GIT_ALLOW_PROTOCOL", "");
     cmd
 }
+
+pub fn git_dir(path: &Path) -> Option<PathBuf> {
+    let out = local("git", path)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(std::str::from_utf8(&out.stdout).ok()?.strip_suffix('\n')?);
+    if !path.is_absolute() || !std::fs::symlink_metadata(&path).ok()?.is_dir() {
+        return None;
+    }
+    path.canonicalize().ok()
+}

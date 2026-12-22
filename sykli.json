@@ -75,6 +75,42 @@
       ]
     },
     {
+      "name": "report",
+      "run": "cargo test --manifest-path linux/Cargo.toml --locked --target-dir target/report-test",
+      "after": ["fmt"],
+      "inputs": [
+        ".gitignore",
+        ".toimija/repo.yaml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "README.md",
+        "fonts/Geist-OFL.txt",
+        "fonts/Geist.ttf",
+        "fonts/GeistMono-OFL.txt",
+        "fonts/GeistMono.ttf",
+        "linux/Cargo.lock",
+        "linux/Cargo.toml",
+        "linux/README.md",
+        "linux/main.rs",
+        "macos/Info.plist",
+        "macos/Leon.icns",
+        "rust-toolchain.toml",
+        "src/brief.rs",
+        "src/context.rs",
+        "src/event.rs",
+        "src/fonts.rs",
+        "src/linux.rs",
+        "src/local.rs",
+        "src/main.rs",
+        "src/store.rs",
+        "src/tests.rs",
+        "src/ui.rs",
+        "src/ui/briefing.rs",
+        "src/ui/reading.rs",
+        "tests/native_text.rs"
+      ]
+    },
+    {
       "name": "test",
       "run": "cargo test --locked --target-dir target",
       "after": [

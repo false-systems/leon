@@ -1,11 +1,11 @@
 use crate::event::{Event, parent};
+use crate::local::git_dir;
 use rusqlite::{Connection, params};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -193,25 +193,6 @@ impl Sources {
         });
         snapshot
     }
-}
-
-fn git_dir(path: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .current_dir(path)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = PathBuf::from(std::str::from_utf8(&out.stdout).ok()?.strip_suffix('\n')?);
-    if !path.is_absolute() || !fs::symlink_metadata(&path).ok()?.is_dir() {
-        return None;
-    }
-    path.canonicalize().ok()
 }
 
 pub fn private_dir() -> Result<PathBuf> {

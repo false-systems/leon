@@ -81,7 +81,16 @@ impl Leon {
     }
 
     pub(super) fn briefing(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(data) = &self.brief.data else {
+        let open = row()
+            .id("open-linux")
+            .cursor_pointer()
+            .px_3()
+            .h(px(32.))
+            .hover(|s| s.bg(rgb(0xe4ddca)))
+            .child(label("OPEN LINUX REPORT…", RUST))
+            .on_click(cx.listener(Self::choose_linux));
+        let imported = self.brief.laptop.as_ref().filter(|_| self.brief.show_linux);
+        let Some(data) = imported.map(|l| &l.data).or(self.brief.data.as_ref()) else {
             if !self.brief.loading {
                 self.brief.loading = true;
                 let paths = self.library.checkouts.clone();
@@ -102,14 +111,14 @@ impl Leon {
                 .p_8()
                 .gap_3()
                 .child(title("Reading local changes, checks and decisions…"))
+                .child(row().child(open))
+                .children(self.brief.error.clone().map(|msg| label(msg, RUST)))
                 .child(label(
                     "The timeline is available while reports load.",
                     MUTED,
                 ));
         };
-        let imported = self.brief.laptop.as_ref().filter(|_| self.brief.show_linux);
         let linux = imported.is_some();
-        let data = imported.map_or(data, |l| &l.data);
         let source = imported.map_or("THIS MAC ONLY".to_owned(), |l| {
             format!("LINUX  /  {}  /  SAVED REPORT", l.host)
         });
@@ -173,16 +182,7 @@ impl Leon {
                             s.brief.show_linux = true
                         }))
                     })
-                    .child(
-                        row()
-                            .id("open-linux")
-                            .cursor_pointer()
-                            .px_3()
-                            .h(px(32.))
-                            .hover(|s| s.bg(rgb(0xe4ddca)))
-                            .child(label("OPEN LINUX REPORT…", RUST))
-                            .on_click(cx.listener(Self::choose_linux)),
-                    ),
+                    .child(open),
             );
         let mut changes = col()
             .flex_1()
@@ -218,8 +218,8 @@ impl Leon {
                 let name = repo.name.clone();
                 let id = change.id.clone();
                 let tip = change.merged_tip.clone();
-                let matched =
-                    self.data.events.iter().any(|e| {
+                let matched = !linux
+                    && self.data.events.iter().any(|e| {
                         e.repo == name && (e.commit == id || tip.as_ref() == Some(&e.commit))
                     });
                 let mut line = row()
@@ -233,7 +233,7 @@ impl Leon {
                             .min_w_0()
                             .child(change.subject.clone()),
                     );
-                if matched && !linux {
+                if matched {
                     line = line.child(label("EVENTS  →", RUST));
                     item = item.child(
                         line.id(("change", 3 * i + j))

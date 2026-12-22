@@ -66,6 +66,20 @@ fn parse(v: &Value) -> Option<Laptop> {
     if data.repos.is_empty() {
         return None;
     }
+    if data.warnings.is_empty()
+        && data.repos.iter().any(|r| {
+            !r.status_known
+                || r.branch.is_empty()
+                || r.changes.is_empty()
+                || !matches!(
+                    r.proof.as_str(),
+                    "proven" | "none" | "failed" | "conflict" | "pending"
+                )
+        })
+    {
+        data.warnings
+            .push("The saved report has incomplete checkout information.".into());
+    }
     Some(Laptop {
         host: host.to_owned(),
         data,
@@ -85,6 +99,8 @@ mod tests {
         let report = parse(&v).unwrap();
         assert_eq!(report.data.warnings.len(), 1);
         assert_eq!(report.data.decisions[0].1, "review me");
+        v["warnings"] = serde_json::json!([]);
+        assert!(!parse(&v).unwrap().data.warnings.is_empty());
         v["stamp"] = serde_json::json!("now");
         assert!(parse(&v).is_none());
     }

@@ -8,7 +8,7 @@ cargo build --locked --release --manifest-path linux/Cargo.toml --target-dir tar
 ./target/release/leon-report linux.json ~/projects/toimija ~/projects/vessa ~/projects/sykli ~/projects/ohjaa
 ```
 
-Use your actual checkout paths. Give a new output name each time; the
+Use one checkout per Git clone. Give a new output name each time; the
 command never overwrites a report. It creates a private JSON file with
 the machine name, UTC timestamp, recent Git subjects and IDs, local branch
 status, warnings and pending decision titles. It includes the machine-wide
