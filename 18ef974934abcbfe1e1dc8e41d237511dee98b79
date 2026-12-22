@@ -1,0 +1,37 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "18ef974934abcbfe1e1dc8e41d237511dee98b79",
+  "head": "be534c280016adb6c96229904d8abdbc7000804a",
+  "base": "b10bf9a74dcd8e79fff74be1daf4299bae48776d",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/ui/live.rs:346 The empty state claims there are no open sessions on this Mac even though repository sessions outside the selected checkouts are never queried, which can hide active work behind a definitive empty result."
+    },
+    {
+      "level": "look",
+      "text": "src/ui/live.rs:41 The branch fallback reads `work`, while the installed Toimija reports expose `branch`, and the tests never exercise a session with a declared branch."
+    },
+    {
+      "level": "look",
+      "text": "src/ui/live.rs:367 The label “Committed” attributes authorship to the agent even though a Vessa trace establishes only a session reference to the commit."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797980678,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
