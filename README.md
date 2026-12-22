@@ -29,6 +29,12 @@ is a coverage gap, not an empty queue. Other local branches and warnings are
 under **Source notes**. The report identifies the machine observed, not the
 computer on which a commit was authored.
 
+**Open Linux report…** reads a file copied from your second laptop, not
+its live state. The saved briefing shows the reported host and UTC time.
+**This Mac** returns to the local reports. No automatic transfer or database
+import. Timeline, Knowledge and the other tabs always describe the Mac.
+See [Linux instructions](linux/README.md).
+
 Click **Events** to open the matching commit or the merged branch tip in
 that repository. The historical views below are separate from the briefing.
 

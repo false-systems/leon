@@ -6,10 +6,14 @@ pub(super) struct State {
     data: Option<Brief>,
     loading: bool,
     details: bool,
+    laptop: Option<crate::linux::Laptop>,
+    show_linux: bool,
+    error: Option<String>,
 }
 
 impl State {
     pub(super) fn refresh(&mut self) {
+        self.show_linux = false;
         if !self.loading {
             self.data = None;
         }
@@ -43,6 +47,39 @@ fn section(name: &str) -> Div {
 }
 
 impl Leon {
+    fn choose_linux(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Linux report".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = match picked.await {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                    cx.background_executor()
+                        .spawn(async move { crate::linux::read(&paths[0]) })
+                        .await
+                }
+                Ok(Ok(None)) => return,
+                _ => Err("Could not open the selected file.".into()),
+            };
+            let _ = weak.update(cx, |v, cx| {
+                match result {
+                    Ok(laptop) => {
+                        v.brief.error = None;
+                        v.brief.laptop = Some(laptop);
+                        v.brief.show_linux = true;
+                        v.brief.details = false;
+                    }
+                    Err(msg) => v.brief.error = Some(msg),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn briefing(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(data) = &self.brief.data else {
             if !self.brief.loading {
@@ -70,7 +107,20 @@ impl Leon {
                     MUTED,
                 ));
         };
-        let partial = !data.warnings.is_empty() || !self.data.incomplete.is_empty();
+        let imported = self.brief.laptop.as_ref().filter(|_| self.brief.show_linux);
+        let linux = imported.is_some();
+        let data = imported.map_or(data, |l| &l.data);
+        let source = imported.map_or("THIS MAC ONLY".to_owned(), |l| {
+            format!("LINUX  /  {}  /  SAVED REPORT", l.host)
+        });
+        let history_warnings: &[String] = if linux { &[] } else { &self.warnings };
+        let missing = !linux
+            && self
+                .data
+                .incomplete
+                .iter()
+                .any(|r| r != "Ohjaa home" && !data.repos.iter().any(|repo| repo.name == *r));
+        let partial = !data.warnings.is_empty() || missing;
         let n = data.decisions.len();
         let headline = match n {
             0 if partial => "Decision coverage is incomplete".to_string(),
@@ -94,10 +144,12 @@ impl Leon {
                     .gap_1()
                     .child(label(
                         format!(
-                            "THIS MAC ONLY    /    {}    /    {}",
+                            "{source}    /    {}    /    {}",
                             data.stamp,
                             if partial {
                                 "PARTIAL  ·  SEE SOURCE NOTES"
+                            } else if linux {
+                                "NOT LIVE"
                             } else {
                                 "LOCAL SNAPSHOT"
                             }
@@ -107,11 +159,30 @@ impl Leon {
                     .child(title(headline).text_size(px(29.)).text_color(rgb(PAPER))),
             )
             .child(
-                div()
+                row()
                     .bg(rgb(PAPER))
-                    .child(button("update", "REFRESH", false, cx, |s| {
-                        s.brief.refresh()
-                    })),
+                    .child(button(
+                        "update",
+                        if linux { "THIS MAC" } else { "REFRESH" },
+                        false,
+                        cx,
+                        |s| s.brief.refresh(),
+                    ))
+                    .when(self.brief.laptop.is_some() && !linux, |r| {
+                        r.child(button("linux", "LINUX", false, cx, |s| {
+                            s.brief.show_linux = true
+                        }))
+                    })
+                    .child(
+                        row()
+                            .id("open-linux")
+                            .cursor_pointer()
+                            .px_3()
+                            .h(px(32.))
+                            .hover(|s| s.bg(rgb(0xe4ddca)))
+                            .child(label("OPEN LINUX REPORT…", RUST))
+                            .on_click(cx.listener(Self::choose_linux)),
+                    ),
             );
         let mut changes = col()
             .flex_1()
@@ -119,7 +190,7 @@ impl Leon {
             .gap_3()
             .child(section("What changed"))
             .child(label("LATEST 3 COMMITS PER CHECKOUT   /   UTC", MUTED))
-            .child(div().text_color(rgb(MUTED)).child("Git can include changes from either laptop. Linux-only work and decisions are not visible here."));
+            .child(div().text_color(rgb(MUTED)).child(if linux {"Saved on the Linux laptop. Open a newer report to update it. Timeline and Knowledge stay on this Mac."} else {"Git can include changes from either laptop. Open a Linux report for the other laptop’s local work."}));
         for (i, repo) in data.repos.iter().enumerate() {
             let status = if repo.proof.is_empty() {
                 "unknown"
@@ -162,7 +233,7 @@ impl Leon {
                             .min_w_0()
                             .child(change.subject.clone()),
                     );
-                if matched {
+                if matched && !linux {
                     line = line.child(label("EVENTS  →", RUST));
                     item = item.child(
                         line.id(("change", 3 * i + j))
@@ -188,11 +259,6 @@ impl Leon {
             .gap_3()
             .child(section("What’s blocked"));
         if data.blocked.is_empty() {
-            let missing = self
-                .data
-                .incomplete
-                .iter()
-                .any(|r| r != "Ohjaa home" && !data.repos.iter().any(|repo| repo.name == *r));
             let summary = if missing
                 || data.repos.is_empty()
                 || data.repos.iter().any(|r| !r.status_known)
@@ -241,8 +307,15 @@ impl Leon {
             MUTED,
         ));
         let mut page = col().flex_1().min_h_0().child(banner);
+        if let Some(msg) = &self.brief.error {
+            page = page.child(
+                title(format!("Linux report not loaded: {msg}"))
+                    .p_3()
+                    .text_color(rgb(RUST)),
+            );
+        }
         let mut body = col()
-            .id("brief-content")
+            .id(("brief-content", usize::from(linux)))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -256,7 +329,7 @@ impl Leon {
                     .child(changes)
                     .child(next),
             );
-        if partial || !data.other.is_empty() || !self.warnings.is_empty() {
+        if partial || !data.other.is_empty() || !history_warnings.is_empty() {
             let caption = if self.brief.details {
                 "HIDE OTHER BRANCHES & SOURCE NOTES"
             } else {
@@ -273,7 +346,7 @@ impl Leon {
                     .other
                     .iter()
                     .chain(&data.warnings)
-                    .chain(&self.warnings)
+                    .chain(history_warnings)
                 {
                     body = body.child(div().flex_none().child(msg.clone()));
                 }

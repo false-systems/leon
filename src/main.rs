@@ -2,6 +2,8 @@ mod brief;
 mod context;
 mod event;
 mod fonts;
+mod linux;
+mod local;
 mod store;
 #[cfg(test)]
 mod tests;

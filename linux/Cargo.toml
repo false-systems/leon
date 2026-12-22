@@ -1,0 +1,12 @@
+[package]
+name = "leon-report"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "leon-report"
+path = "main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde_json = "1"

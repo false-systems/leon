@@ -1,4 +1,5 @@
 /target/
+/linux/target/
 /.sykli/
 /.toimija/*
 !/.toimija/repo.yaml

@@ -1,5 +1,5 @@
 //! A point-in-time local reading. Never turn old occurrence flags into pending decisions.
-use crate::context::local;
+use crate::local::local;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,6 @@ impl Brief {
             let history = local("git", path)
                 .args([
                     "--no-replace-objects",
-                    "--no-lazy-fetch",
                     "log",
                     "--no-patch",
                     "--no-notes",
@@ -131,7 +130,7 @@ impl Brief {
             brief.pending(&report);
         }
         let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
-        brief.stamp = at.format("%d %b  %H:%M:%S UTC").to_string();
+        brief.stamp = at.format("%Y-%m-%d  %H:%M:%S UTC").to_string();
         brief
     }
 
@@ -292,7 +291,7 @@ impl Brief {
                             format!("{label}  /  Sykli"),
                             format!(
                                 "{why} for {}. Inspect this revision with sykli status.",
-                                crate::event::short(commit)
+                                commit.get(..8).unwrap_or(commit)
                             ),
                         ));
                         reasons.push("waiting for approval".into());

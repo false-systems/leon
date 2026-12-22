@@ -421,7 +421,7 @@ impl Leon {
         }
         head = head.child(div().flex_1());
         if self.tab == Tab::Briefing {
-            return head.child(label("LOCAL  /  WORKSPACE", MUTED));
+            return head.child(label("WORKSPACE", MUTED));
         }
         if self.tab == Tab::Library {
             head = head.child(label("OHJAA  /  CURRENT", MUTED));
