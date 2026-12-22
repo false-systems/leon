@@ -16,11 +16,21 @@ cargo run --locked -- --check ../toimija ../sykli ../vessa ../ohjaa
 Give Git checkout paths. Worktrees of one clone count once. With no arguments
 Leon uses the JSON array of absolute paths in
 `~/Library/Application Support/Leon/checkouts.json` if present, otherwise the
-current directory. Restart to change roots. The window can use Ohjaa for
-current knowledge. `--check` reads only event stores, as before.
+current directory. Restart to change roots. `--check` reads only event stores.
 An installed Leon.app opens the same view from Finder.
 
 ## Read the work
+
+**Briefing** opens first. It reads the last three first-parent Git subjects per
+checkout, local `sykli status --json` against the last fetched base, and the
+machine-wide `ohjaa review --list --json` queue. Refresh to take another
+snapshot. Nothing is fetched or approved. A missing tool or incomplete report
+is a coverage gap, not an empty queue. Other local branches and warnings are
+under **Source notes**. The report identifies the machine observed, not the
+computer on which a commit was authored.
+
+Click **Events** to open the matching commit or the merged branch tip in
+that repository. The historical views below are separate from the briefing.
 
 The left column follows retained events, newest first. **Work** shows events
 with an operation ID, **Signals** shows recorded failures, partial checks and
@@ -47,7 +57,7 @@ Ohjaa in `~/.cargo/bin` or on PATH for the current view.
 | Action | Control |
 |---|---|
 | Search a repository, ID, agent or status | ⌘K or /, then type; Esc clears |
-| Switch views | 1–4 |
+| Briefing / switch views | B / 1–4 |
 | Select an event | ↑ / ↓ |
 | Stop at the selection and step through timestamps | ← / →; LIVE returns to now |
 | Pan / zoom / recenter | Drag or scroll / ⌘ scroll or + and − / 0 |

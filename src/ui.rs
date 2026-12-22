@@ -1,3 +1,4 @@
+mod briefing;
 mod reading;
 use crate::context::{Library, Report, Subjects};
 use crate::event::{Event, Link, link};
@@ -45,6 +46,7 @@ fn tone(e: &Event) -> u32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Briefing,
     All,
     Work,
     Signals,
@@ -58,12 +60,13 @@ impl Tab {
             Self::Signals => e.problem(),
             Self::Work => !e.operation.is_empty(),
             Self::Knowledge => e.source == "ohjaa",
-            Self::Library => false,
+            Self::Briefing | Self::Library => false,
         }
     }
 }
 
 struct Leon<F = FocusHandle> {
+    brief: briefing::State,
     library: Library,
     map: bool,
     data: Snapshot,
@@ -84,6 +87,17 @@ struct Leon<F = FocusHandle> {
 
 impl<F> Leon<F> {
     fn switch(&mut self, tab: Tab) {
+        if tab == Tab::Briefing {
+            self.brief.refresh();
+        }
+        if self.tab == Tab::Briefing || tab == Tab::Briefing {
+            self.searching = false;
+            self.query.clear();
+            self.repo = None;
+            self.cutoff = None;
+            self.warnings = self.data.warnings(None);
+            self.map = false;
+        }
         if tab == Tab::Library {
             let checkout = self
                 .selected
@@ -285,6 +299,13 @@ impl Leon {
             cx.quit();
             return;
         }
+        if self.tab == Tab::Briefing && !matches!(k.key.as_str(), "1" | "2" | "3" | "4") {
+            if k.modifiers.platform && k.key == "k" || k.key == "/" {
+                self.switch(Tab::All);
+            } else {
+                return;
+            }
+        }
         if k.modifiers.platform && k.key == "k" || !self.searching && k.key == "/" {
             self.searching = true;
         } else if k.key == "escape" {
@@ -318,8 +339,9 @@ impl Leon {
                 "0" => self.select(self.selected),
                 "left" if self.tab != Tab::Library => self.history(true),
                 "right" if self.tab != Tab::Library => self.history(false),
-                "1" | "2" | "3" | "4" => {
+                "b" | "1" | "2" | "3" | "4" => {
                     self.switch(match k.key.as_str() {
+                        "b" => Tab::Briefing,
                         "1" => Tab::All,
                         "2" => Tab::Work,
                         "3" => Tab::Signals,
@@ -381,6 +403,7 @@ impl Leon {
                     .child("Leon"),
             );
         for (id, name, tab) in [
+            ("briefing", "BRIEFING", Tab::Briefing),
             ("all", "01  TIMELINE", Tab::All),
             ("work", "02  WORK", Tab::Work),
             ("alerts", "03  SIGNALS", Tab::Signals),
@@ -397,6 +420,9 @@ impl Leon {
             ));
         }
         head = head.child(div().flex_1());
+        if self.tab == Tab::Briefing {
+            return head.child(label("LOCAL  /  WORKSPACE", MUTED));
+        }
         if self.tab == Tab::Library {
             head = head.child(label("OHJAA  /  CURRENT", MUTED));
         } else if partial {
@@ -616,7 +642,9 @@ impl Leon {
                     "No matching proposals or acceptances in this history. Current shows the knowledge that applies now."
                 }
                 Tab::Signals => "No matching failures or review concerns in retained events.",
-                Tab::All => "No events here. Select another repository or clear search with Esc.",
+                Tab::All | Tab::Briefing => {
+                    "No events here. Select another repository or clear search with Esc."
+                }
             };
             return area.child(div().p_6().text_color(rgb(PAPER)).child(message));
         };
@@ -785,6 +813,9 @@ impl Render for Leon {
             .text_color(rgb(INK))
             .text_size(px(13.))
             .child(self.top(cx));
+        if self.tab == Tab::Briefing {
+            return page.child(self.briefing(cx));
+        }
         if self.tab == Tab::Library {
             return page.child(self.knowledge(cx));
         }
@@ -919,7 +950,8 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                 cx.new(move |cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
-                    let mut view = Leon {
+                    let view = Leon {
+                        brief: Default::default(),
                         library: Library {
                             checkouts: sources.checkouts(),
                             ..Default::default()
@@ -929,7 +961,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                         data,
                         selected: None,
                         repo: None,
-                        tab: Tab::All,
+                        tab: Tab::Briefing,
                         query: String::new(),
                         searching: false,
                         cutoff: None,
@@ -940,10 +972,6 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                         focus,
                         scroll: ScrollHandle::new(),
                     };
-                    let initial = (0..view.data.events.len())
-                        .find(|i| !view.neighbors(*i).is_empty())
-                        .or_else(|| (!view.data.events.is_empty()).then_some(0));
-                    view.select(initial);
                     cx.spawn(async move |weak, cx| {
                         let mut sources = sources;
                         let mut previous: Option<(Snapshot, Instant)> = None;
@@ -1000,8 +1028,9 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
 #[cfg(test)]
 mod tests {
     use super::{Event, Leon, Link, Point, ScrollHandle, Snapshot, Tab};
-    fn view() -> Leon<()> {
+    pub(super) fn view() -> Leon<()> {
         Leon {
+            brief: Default::default(),
             library: Default::default(),
             map: false,
             data: Snapshot {

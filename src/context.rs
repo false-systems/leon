@@ -21,12 +21,7 @@ impl Subjects {
             }
             // IDs are full digests validated by Event::parse. Do not fetch missing
             // objects in partial clones or substitute local replacement commits.
-            let Ok(out) = Command::new("git")
-                .current_dir(path)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_COMMON_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env("GIT_ALLOW_PROTOCOL", "")
+            let Ok(out) = local("git", path)
                 .args([
                     "--no-replace-objects",
                     "--no-lazy-fetch",
@@ -146,22 +141,30 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+// Finder does not normally inherit the shell's tool directories.
+pub fn local(name: &str, path: &Path) -> Command {
+    let installed = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && name != "git")
+        .and_then(|home| {
+            [".cargo/bin", ".local/bin"]
+                .into_iter()
+                .map(|dir| home.join(dir).join(name))
+                .find(|p| p.is_file())
+        });
+    let mut cmd = Command::new(installed.unwrap_or_else(|| name.into()));
+    cmd.current_dir(path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
 impl Report {
     pub fn read(path: &Path) -> Self {
-        // Finder does not normally inherit the shell's Cargo bin directory.
-        let installed = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join(".cargo/bin/ohjaa"))
-            .filter(|p| p.is_absolute() && p.is_file());
-        let mut cmd = Command::new(installed.unwrap_or_else(|| "ohjaa".into()));
-        match cmd
-            .arg("list")
-            .current_dir(path)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .output()
-        {
+        match local("ohjaa", path).arg("list").output() {
             Ok(out) => Self::parse(
                 out.status.code(),
                 &String::from_utf8_lossy(&out.stdout),

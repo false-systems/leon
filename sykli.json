@@ -17,6 +17,7 @@
         "macos/Info.plist",
         "macos/Leon.icns",
         "rust-toolchain.toml",
+        "src/brief.rs",
         "src/context.rs",
         "src/event.rs",
         "src/fonts.rs",
@@ -24,6 +25,7 @@
         "src/store.rs",
         "src/tests.rs",
         "src/ui.rs",
+        "src/ui/briefing.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -47,6 +49,7 @@
         "macos/Info.plist",
         "macos/Leon.icns",
         "rust-toolchain.toml",
+        "src/brief.rs",
         "src/context.rs",
         "src/event.rs",
         "src/fonts.rs",
@@ -54,6 +57,7 @@
         "src/store.rs",
         "src/tests.rs",
         "src/ui.rs",
+        "src/ui/briefing.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -77,6 +81,7 @@
         "macos/Info.plist",
         "macos/Leon.icns",
         "rust-toolchain.toml",
+        "src/brief.rs",
         "src/context.rs",
         "src/event.rs",
         "src/fonts.rs",
@@ -84,6 +89,7 @@
         "src/store.rs",
         "src/tests.rs",
         "src/ui.rs",
+        "src/ui/briefing.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
@@ -107,6 +113,7 @@
         "macos/Info.plist",
         "macos/Leon.icns",
         "rust-toolchain.toml",
+        "src/brief.rs",
         "src/context.rs",
         "src/event.rs",
         "src/fonts.rs",
@@ -114,6 +121,7 @@
         "src/store.rs",
         "src/tests.rs",
         "src/ui.rs",
+        "src/ui/briefing.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
       ]
