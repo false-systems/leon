@@ -152,6 +152,8 @@ impl Event {
                     let op = key(op)?;
                     if keys.contains(&op) {
                         e.operation = op.into();
+                    } else {
+                        e.detail = "Operation missing from correlation keys".into();
                     }
                 }
                 if let Some(run) = d.get("run") {

@@ -60,11 +60,15 @@ fn report(data: &Snapshot) -> i32 {
     }
     for name in &data.repos {
         let events: Vec<_> = data.events.iter().filter(|e| e.repo == *name).collect();
+        if data.incomplete.contains(name) {
+            println!("{name}: {}", partial_counts(events.len()));
+            continue;
+        }
         let mut causal = 0;
         let mut shared = 0;
         for (i, e) in events.iter().enumerate() {
             for b in &events[..i] {
-                match event::link(e, b, &data.events, !data.incomplete.contains(name)) {
+                match event::link(e, b, &data.events, true) {
                     Some(event::Link::Shared(_)) => shared += 1,
                     Some(_) => causal += 1,
                     None => (),
@@ -81,6 +85,14 @@ fn report(data: &Snapshot) -> i32 {
     } else {
         eprintln!("leon: partial coverage");
         4
+    }
+}
+
+fn partial_counts(n: usize) -> String {
+    if n == 0 {
+        "partial · event and connection counts unknown".into()
+    } else {
+        format!("partial · at least {n} retained · connection counts unknown")
     }
 }
 

@@ -124,6 +124,25 @@ fn no_forged_producer_or_dirty_commit() {
 }
 
 #[test]
+fn trace_with_uncorrelated_operation_is_partial() {
+    let commit = "b".repeat(40);
+    let mut trace = event(
+        &format!("demo-one-{commit}"),
+        "vessa",
+        "session.traced",
+        json!({"agent":"demo","session":"one","operation":"101-2","commit":commit}),
+    );
+    trace["correlation_keys"] = json!(["one"]);
+    let e = Event::parse("demo", false, &trace).unwrap();
+    assert!(e.operation.is_empty());
+    let snapshot = store::Snapshot {
+        events: vec![e],
+        ..Default::default()
+    };
+    assert!(!snapshot.warnings(None).is_empty());
+}
+
+#[test]
 fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
     let dir = std::env::temp_dir().join(format!(
         "leon-test-{}-{}",
@@ -142,7 +161,15 @@ fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
     let events = dir.join(".git/false/occurrences");
     fs::create_dir_all(&events).unwrap();
     let mut db = store::open(&dir).unwrap();
-    let sources = Sources::new(vec![dir.clone(), dir.clone()], dir.join("none"));
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["worktree", "add", "--orphan", "-b", "other", "-q", "linked"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sources = Sources::new(vec![dir.clone(), dir.join("linked")], dir.join("none"));
     let file = events.join("work-101-2.json");
     let v = event(
         "work-101-2",
@@ -172,6 +199,9 @@ fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
     let mut next = sources.read();
     store::sync(&mut db, &mut next).unwrap();
     assert!(next.events.is_empty());
+    assert!(next.incomplete.contains(&next.repos[0]));
+    assert!(!crate::partial_counts(next.events.len()).contains('0'));
+    assert!(crate::partial_counts(partial.events.len()).contains("at least 1"));
     assert_eq!(
         db.query_row("SELECT count(*) FROM event", [], |row| row
             .get::<_, usize>(0))

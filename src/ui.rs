@@ -126,6 +126,13 @@ impl<F> Leon<F> {
                 .position(|e| e.repo == old.repo && e.id == old.id)
         });
         self.data = data;
+        if self
+            .repo
+            .as_ref()
+            .is_some_and(|name| !self.data.repos.contains(name))
+        {
+            self.repo = None;
+        }
         self.warnings = self.data.warnings(self.cutoff);
         if self.warnings.is_empty() {
             self.show_gaps = false;
@@ -355,7 +362,11 @@ impl Leon {
             list = list.child(
                 div()
                     .p_4()
-                    .child("No matching events")
+                    .child(if self.warnings.is_empty() {
+                        "No matching events"
+                    } else {
+                        "No matching records available. Check partial coverage."
+                    })
                     .text_color(rgb(MUTED)),
             );
         }
@@ -363,6 +374,8 @@ impl Leon {
             format!("{}▏", self.query)
         } else if !self.query.is_empty() {
             self.query.clone()
+        } else if visible.is_empty() && !self.warnings.is_empty() {
+            "01  /  PARTIAL   ·   UTC".into()
         } else {
             format!(
                 "01  /  {}{} EVENTS   ·   UTC",
@@ -863,6 +876,15 @@ mod tests {
         changed.events[1].status = "passed".into();
         v.refresh(changed);
         assert_eq!(v.selected, None);
+    }
+
+    #[test]
+    fn disappearing_checkout_removes_its_filter() {
+        let mut v = view();
+        v.repo = Some("gone".into());
+        v.refresh(v.data.clone());
+        assert_eq!(v.repo, None);
+        assert_eq!(v.visible().len(), 3);
     }
 
     #[test]
