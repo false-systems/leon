@@ -70,6 +70,7 @@ impl Brief {
                 name: name.clone(),
                 ..Repo::default()
             };
+            let before = brief.warnings.len();
             let report = brief.json(
                 path,
                 name,
@@ -110,6 +111,7 @@ impl Brief {
             }
             if let Some(report) = report {
                 brief.status(&mut repo, &report);
+                repo.status_known &= before == brief.warnings.len();
             }
             brief.repos.push(repo);
         }
@@ -211,6 +213,7 @@ impl Brief {
 
     fn status(&mut self, repo: &mut Repo, doc: &Value) {
         let name = &repo.name;
+        let warnings_before = self.warnings.len();
         self.notices(name, &doc["warnings"]);
         let Some(rows) = doc["branches"].as_array() else {
             self.warnings.push(format!("{name}: no branch report"));
@@ -229,11 +232,10 @@ impl Brief {
             let review = row["review"].as_str().unwrap_or("unknown");
             let approval = row["land"]["approval"].as_str().unwrap_or("unknown");
             let label = format!("{name} / {branch}");
-            let warnings_before = self.warnings.len();
             if current {
-                if repo.changes.first().is_some_and(|head| head.id != commit) {
+                if repo.changes.first().is_none_or(|head| head.id != commit) {
                     self.warnings.push(format!(
-                        "{name}: checkout changed during refresh. Refresh again."
+                        "{name}: cannot confirm the checked-out revision. Refresh again."
                     ));
                     continue;
                 }
@@ -325,10 +327,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn checkout(id: &str) -> Repo {
+        Repo {
+            changes: vec![Change::parse(&format!("1\0{id}\0\0title")).unwrap()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_checkout_or_partial_report_cannot_claim_clear_status() {
+        let mut b = Brief::default();
+        let mut repo = Repo::default();
+        let mut report = json!({"warnings":[],"branches":[
+            {"current":true,"branch":"topic","commit":"abc","proof":"failed","review":"blocking","ahead":1,"behind":0,
+             "land":{"approval":"needed","needs":{"review":true}}}
+        ]});
+        b.status(&mut repo, &report);
+        assert!(b.decisions.is_empty() && b.blocked.is_empty());
+        repo.changes.push(Change::parse("1\0abc\0\0title").unwrap());
+        report["warnings"] = json!(["could not inspect part of this checkout"]);
+        b.status(&mut repo, &report);
+        assert!(!repo.status_known);
+        assert_eq!(b.decisions.len(), 1);
+    }
+
     #[test]
     fn proven_does_not_replace_an_unknown_base() {
         let mut b = Brief::default();
-        let mut repo = Repo::default();
+        let mut repo = checkout("aaa");
         b.status(&mut repo, &json!({"warnings":[],"branches":[
             {"current":true,"branch":"topic","commit":"aaa","proof":"proven","review":"none","ahead":null,"behind":null}
         ]}));
@@ -340,7 +366,7 @@ mod tests {
     #[test]
     fn blocking_review_survives_unknown_distance() {
         let mut b = Brief::default();
-        b.status(&mut Repo::default(), &json!({"warnings":[],"branches":[
+        b.status(&mut checkout("aaa"), &json!({"warnings":[],"branches":[
             {"current":true,"branch":"topic","commit":"aaa","proof":"proven","review":"blocking"}
         ]}));
         assert!(b.blocked.iter().any(|s| s.contains("blocking review")));
@@ -366,7 +392,7 @@ mod tests {
         let mut b = Brief::default();
         let mut repo = Repo {
             name: "demo".into(),
-            ..Default::default()
+            ..checkout("1234567890")
         };
         let active = json!({"branch":"feature","current":true,"commit":"1234567890","proof":"proven",
             "review":"look","ahead":1,"behind":0,"land":{"approval":"needed","needs":{"review":true}}});
@@ -384,7 +410,7 @@ mod tests {
     #[test]
     fn incomplete_reports_do_not_erase_real_failures_or_pending_items() {
         let mut b = Brief::default();
-        b.status(&mut Repo::default(),&json!({"warnings":["missing base"],"branches":[
+        b.status(&mut checkout("bbb"),&json!({"warnings":["missing base"],"branches":[
             {"current":true,"branch":"dev","commit":"bbb","proof":"failed","ahead":null,"behind":null}
         ]}));
         b.pending(&json!({"waiting":[{},{"id":"rule","scope":"mine","title":"Test rule","kind":"decision"}],

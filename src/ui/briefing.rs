@@ -188,16 +188,27 @@ impl Leon {
             .gap_3()
             .child(section("What’s blocked"));
         if data.blocked.is_empty() {
-            next = next.child(title(
-                if data.repos.is_empty()
-                    || data.repos.iter().any(|r| !r.status_known)
-                    || !self.data.incomplete.is_empty()
-                {
-                    "Checked-out branch status incomplete"
+            let missing = self
+                .data
+                .incomplete
+                .iter()
+                .any(|r| r != "Ohjaa home" && !data.repos.iter().any(|repo| repo.name == *r));
+            let summary = if missing
+                || data.repos.is_empty()
+                || data.repos.iter().any(|r| !r.status_known)
+            {
+                let proven = data.repos.iter().filter(|r| r.proof == "proven").count();
+                if proven > 0 {
+                    format!(
+                        "{proven} checked-out branches have passing proof. Branch reports are partial; see source notes."
+                    )
                 } else {
-                    "No reported blocker on the checked-out branches."
-                },
-            ));
+                    "Checked-out branch status incomplete. See source notes.".into()
+                }
+            } else {
+                "No reported blocker on the checked-out branches.".into()
+            };
+            next = next.child(title(summary));
         }
         for issue in &data.blocked {
             next = next.child(title(issue.clone()).text_color(rgb(RUST)));
