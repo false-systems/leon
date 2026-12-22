@@ -61,22 +61,19 @@ fn parse(v: &Value) -> Option<Laptop> {
                 merged_tip: None,
             });
         }
+        repo.status_known &= !repo.branch.is_empty()
+            && !repo.changes.is_empty()
+            && match repo.proof.as_str() {
+                "proven" => true,
+                "none" | "failed" | "conflict" | "pending" => !data.blocked.is_empty(),
+                _ => false,
+            };
         data.repos.push(repo);
     }
     if data.repos.is_empty() {
         return None;
     }
-    if data.warnings.is_empty()
-        && data.repos.iter().any(|r| {
-            !r.status_known
-                || r.branch.is_empty()
-                || r.changes.is_empty()
-                || !matches!(
-                    r.proof.as_str(),
-                    "proven" | "none" | "failed" | "conflict" | "pending"
-                )
-        })
-    {
+    if data.warnings.is_empty() && data.repos.iter().any(|r| !r.status_known) {
         data.warnings
             .push("The saved report has incomplete checkout information.".into());
     }
@@ -101,6 +98,8 @@ mod tests {
         assert_eq!(report.data.decisions[0].1, "review me");
         v["warnings"] = serde_json::json!([]);
         assert!(!parse(&v).unwrap().data.warnings.is_empty());
+        v["repos"][0]["status_known"] = serde_json::json!(true);
+        assert!(!parse(&v).unwrap().data.repos[0].status_known);
         v["stamp"] = serde_json::json!("now");
         assert!(parse(&v).is_none());
     }
