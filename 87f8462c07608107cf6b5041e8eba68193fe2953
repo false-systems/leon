@@ -1,0 +1,41 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "87f8462c07608107cf6b5041e8eba68193fe2953",
+  "head": "e24dabbeafe80bc684abee16d834c754a8017bc9",
+  "base": "a70edffcdadffb4a4d09a7708a8d3b3e977601cf",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/main.rs:74 An unreadable event directory produces a misleading `0 retained · 0 causal · 0 shared` even though all three counts are unknown, contrary to the repository’s partial-coverage rule."
+    },
+    {
+      "level": "blocking",
+      "text": "src/event.rs:151 A trace with a recorded operation missing from its correlation keys silently loses that operation and, without a run or parent, can pass `--check` with complete coverage."
+    },
+    {
+      "level": "look",
+      "text": "src/ui.rs:121 If the selected checkout becomes unavailable during refresh, its filter remains active after its button disappears, leaving an empty timeline until the user selects another filter."
+    },
+    {
+      "level": "look",
+      "text": "src/tests.rs:125 The integration test passes the same directory twice, so it does not verify the documented deduplication of distinct Git worktrees sharing a common directory."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797945249,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
