@@ -21,7 +21,8 @@ An installed Leon.app opens the same view from Finder.
 
 ## Read the work
 
-**Now** opens with one row per open Toimija session on this Mac: agent,
+**Now** opens with one row per open Toimija session in the selected
+checkouts or outside repositories on this Mac: agent,
 task, latest step. It polls `toimija sessions --json` in the selected
 checkouts and `--outside-repos` for workspace sessions every five seconds.
 It can't see unwrapped agents. An open session can be idle.

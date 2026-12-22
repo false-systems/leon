@@ -55,6 +55,12 @@ impl Worker {
             .map(line)
             .find(|s| !s.is_empty())
             .or_else(|| branch.map(str::to_owned))
+            .or_else(|| {
+                v["branch"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|b| format!("Started on {b}"))
+            })
             .unwrap_or_else(|| "No task declared".into());
         let state = match (v["liveness"].as_str()?, v["pid_check"].as_str()?) {
             ("stale", _) => "Stale session",
@@ -316,7 +322,11 @@ impl Leon {
                     .text_size(px(34.))
                     .child("L E O N"),
             )
-            .child(div().ml_5().child(label("NOW   /   THIS MAC", MUTED)))
+            .child(
+                div()
+                    .ml_5()
+                    .child(label("NOW   /   WORKSPACE & SELECTED CHECKOUTS", MUTED)),
+            )
             .child(div().flex_1())
             .child(button("history", "HISTORY  →", false, cx, |v| {
                 v.switch(Tab::Briefing)
@@ -343,7 +353,7 @@ impl Leon {
         page = page.child(columns);
         if board.rows.is_empty() {
             let empty = if board.gaps.is_empty() {
-                "No open Toimija sessions on this Mac."
+                "No open Toimija sessions in the selected checkouts or outside repositories."
             } else {
                 "No sessions visible. Some sources are unavailable."
             };
@@ -361,10 +371,10 @@ impl Leon {
             );
             let (step, status) = if let Some(e) = result {
                 let step = if e.kind == "session.traced" {
-                    self.data
-                        .subjects
-                        .get(e)
-                        .map_or_else(|| "Commit recorded".into(), |s| format!("Committed: {s}"))
+                    self.data.subjects.get(e).map_or_else(
+                        || "Linked to a commit".into(),
+                        |s| format!("Linked commit: {s}"),
+                    )
                 } else {
                     e.headline()
                 };
@@ -512,6 +522,17 @@ mod tests {
         assert_eq!(board.rows["b"].agent, "Codex");
         assert_eq!(board.rows["b"].task, "No task declared");
         assert!(board.gaps.contains("project: marker unreadable"));
+    }
+
+    #[test]
+    fn branch_only_sessions_name_the_launch_branch_without_claiming_it_is_current() {
+        let mut a = session("a", 10);
+        a["intent"] = Value::Null;
+        a["branch"] = json!("fix/queue");
+        let worker = super::Worker::parse(&a, "demo").unwrap();
+        assert_eq!(worker.task, "Started on fix/queue");
+        a["work"] = json!("fix/second");
+        assert_eq!(super::Worker::parse(&a, "demo").unwrap().task, "fix/second");
     }
 
     #[test]
