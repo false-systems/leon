@@ -1,6 +1,8 @@
 //! Display-only projection of Toimija's open sessions, not a second event store.
 use super::*;
+mod detail;
 mod route;
+pub(super) use detail::Drill;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,12 @@ struct Boundary {
     declared: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sample {
+    first: i64,
+    last: i64,
+    name: &'static str,
+}
 struct Worker {
     source: String,
     agent: String,
@@ -33,12 +41,13 @@ struct Worker {
     state: &'static str,
     pid: Option<u32>,
     running: Option<&'static str>,
-    samples: Vec<(i64, &'static str)>,
+    samples: Vec<Sample>,
     task_since: i64,
     marker_at: Option<i64>,
     line_no: usize,
     declared: bool,
     roots: BTreeSet<PathBuf>,
+    scope: Vec<String>,
     nearby: Option<(i64, String, String)>,
 }
 
@@ -96,6 +105,7 @@ impl Worker {
             _ => return None,
         };
         let mut roots = BTreeSet::new();
+        let mut scope_labels = Vec::new();
         if let Some(dir) = v["worktree"]
             .as_str()
             .map(Path::new)
@@ -108,7 +118,15 @@ impl Worker {
                 .filter_map(Value::as_str)
             {
                 if !scope.is_empty() {
-                    roots.insert(dir.join(scope));
+                    let path = dir.join(scope);
+                    let relative = path.strip_prefix(dir).unwrap_or(&path);
+                    let label = if relative.as_os_str().is_empty() {
+                        ".".to_owned()
+                    } else {
+                        line(&relative.to_string_lossy())
+                    };
+                    scope_labels.push(label);
+                    roots.insert(path);
                 }
             }
         }
@@ -121,6 +139,7 @@ impl Worker {
             marker_at: v["last_seen_at"].as_i64(),
             declared: v["intent"].as_str().is_some_and(|s| !s.trim().is_empty()),
             roots,
+            scope: scope_labels,
             nearby: None,
             agent: line(agent),
             source: if v["found"] == "scope" {
@@ -137,6 +156,11 @@ impl Worker {
 }
 
 impl Board {
+    fn ordered(&self) -> Vec<(&String, &Worker)> {
+        let mut rows: Vec<_> = self.rows.iter().collect();
+        rows.sort_by_key(|(_, w)| (w.state != "Open", std::cmp::Reverse(w.started)));
+        rows
+    }
     // A tool that disappeared may have failed. Remember the observation,
     // never turn it into a result or keep it once the session disappears.
     pub(super) fn observe(&mut self, previous: Option<&Self>, now: i64) {
@@ -187,7 +211,7 @@ impl Board {
                         && worker.running.is_some()
                         && let Some(s) = worker.samples.last_mut()
                     {
-                        s.0 = now;
+                        s.last = now;
                         continue;
                     }
                 }
@@ -207,7 +231,11 @@ impl Board {
                 }
             }
             if let Some(tool) = worker.running {
-                worker.samples.push((now, tool));
+                worker.samples.push(Sample {
+                    first: now,
+                    last: now,
+                    name: tool,
+                });
                 if worker.samples.len() > route::LIMIT + 1 {
                     worker.samples.remove(0);
                 }
@@ -411,10 +439,13 @@ impl Leon {
         let mut page = col()
             .size_full()
             .bg(rgb(route::STOCK))
-            .child(route::header(cx));
+            .child(route::header(cx, self.drill.is_some()));
         let Some(board) = &self.board else {
             return page.child(div().mx_8().child(title("Reading open sessions…")));
         };
+        if let Some(drill) = &self.drill {
+            return page.child(detail::page(drill, board, &self.data, cx));
+        }
         let mut list = col()
             .mx_8()
             .flex_1()
@@ -431,10 +462,8 @@ impl Leon {
             list = list.child(div().py_6().child(title(empty)));
         }
         let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
-        let mut rows: Vec<_> = board.rows.iter().collect();
-        rows.sort_by_key(|(_, w)| (w.state != "Open", std::cmp::Reverse(w.started)));
-        for (id, w) in rows {
-            list = list.child(route::lane(w, id, &self.data, now));
+        for (id, w) in board.ordered() {
+            list = list.child(route::lane(w, id, &self.data, now, cx, None));
         }
         for gap in &board.gaps {
             list = list.child(div().py_2().child(label(gap.clone(), RUST)));
@@ -479,7 +508,8 @@ mod tests {
 
     #[test]
     fn workspace_deduplication_does_not_merge_two_agents_in_the_same_directory() {
-        let a = session("a", 10);
+        let mut a = session("a", 10);
+        a["scope"] = json!(["project", "client/src", "/work/backend/src"]);
         let mut b = session("b", 20);
         b["agent"] = json!(["codex", "exec", "private", "--model", "not metadata"]);
         b["intent"] = Value::Null;
@@ -498,6 +528,7 @@ mod tests {
         let w = &board.rows["a"];
         assert_eq!(w.agent, "Codex");
         assert_eq!(w.task, "Fix tests");
+        assert_eq!(w.scope, ["project", "client/src", "backend/src"]);
         assert!(w.roots.contains(Path::new("/work/project")));
         assert!(!w.roots.contains(Path::new("/work")));
         assert_eq!(board.rows["b"].agent, "Codex");
@@ -539,7 +570,14 @@ mod tests {
         );
         next.observe(Some(&board), 160);
         assert_eq!(next.rows["b"].running, None);
-        assert_eq!(next.rows["b"].samples, [(150, "Running Cargo")]);
+        assert_eq!(
+            next.rows["b"].samples,
+            [super::Sample {
+                first: 150,
+                last: 150,
+                name: "Running Cargo"
+            }]
+        );
         assert!(next.rows["c"].samples.is_empty());
         assert!(!next.rows.contains_key("a"));
     }
@@ -584,7 +622,14 @@ mod tests {
         };
         let start = scan(None, "Fix tests", Some("Compiling"), 115);
         let same = scan(Some(&start), "Fix tests", Some("Compiling"), 120);
-        assert_eq!(same.rows["a"].samples, [(120, "Compiling")]);
+        assert_eq!(
+            same.rows["a"].samples,
+            [super::Sample {
+                first: 115,
+                last: 120,
+                name: "Compiling"
+            }]
+        );
         let pause = scan(Some(&same), "Fix tests", None, 125);
         let retry = scan(Some(&pause), "Fix tests", Some("Compiling"), 130);
         let after = scan(Some(&retry), "Fix tests", None, 140);
@@ -601,7 +646,7 @@ mod tests {
         };
         let stops = route::steps(&after.rows["a"], "a", &data);
         assert!(
-            matches!(stops.as_slice(),[route::Step::Tool(_,120,false),route::Step::Record(e),route::Step::Tool(_,130,false),route::Step::Record(f)] if e.status=="failed" && f.status=="passed")
+            matches!(stops.as_slice(),[route::Step::Tool(super::Sample{last:120,..},false),route::Step::Record(e),route::Step::Tool(super::Sample{last:130,..},false),route::Step::Record(f)] if e.status=="failed" && f.status=="passed")
         );
         let new = scan(Some(&after), "Write docs", None, 145);
         assert!(route::steps(&new.rows["a"], "a", &data).is_empty());

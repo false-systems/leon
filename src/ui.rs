@@ -71,6 +71,7 @@ impl Tab {
 
 struct Leon<F = FocusHandle> {
     board: Option<live::Board>,
+    drill: Option<live::Drill>,
     brief: briefing::State,
     library: Library,
     map: bool,
@@ -329,6 +330,10 @@ impl Leon {
         let k = &ev.keystroke;
         if k.modifiers.platform && k.key == "q" {
             cx.quit();
+            return;
+        }
+        if self.tab == Tab::Live && self.route_key(&k.key) {
+            cx.notify();
             return;
         }
         if !self.searching && k.key == "l"
@@ -1056,6 +1061,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     window.focus(&focus);
                     let view = Leon {
                         board: None,
+                        drill: None,
                         brief: Default::default(),
                         library: Library {
                             checkouts: sources.checkouts(),
@@ -1166,6 +1172,7 @@ mod tests {
     pub(super) fn view() -> Leon<()> {
         Leon {
             board: None,
+            drill: None,
             brief: Default::default(),
             library: Default::default(),
             map: false,

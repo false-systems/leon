@@ -37,6 +37,16 @@ A cross marks results worth attention. A dashed section indicates missing
 or omitted steps, or context rather than a session link. An ellipsis after
 the task means the line is showing only recent steps.
 
+Click **an agent** to follow the latest step. Click **a stop** to pin it
+while the line updates. The detail view lists retained observations for
+the task, newest first. Select one to see its source, time and what it
+means. A failed check can show a later result for the same revision in
+that session. **Open record** takes you to the underlying event when
+available. **Now** returns to the route.
+
+Use ← / → to change agents, ↑ / ↓ to select stops, and Enter to follow
+the latest step. Esc or **All agents** returns to the overview.
+
 Leon samples development tools by process name and parent ID, never by
 command arguments. Seeing a tool isn't a result. Only events with this
 session ID put checks, reviews and commit links on its line. A Git tip

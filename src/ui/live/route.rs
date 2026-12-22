@@ -11,17 +11,18 @@ pub(super) const STOCK: u32 = 0xf7f3e8;
 #[derive(Clone, Copy)]
 pub(super) enum Step<'a> {
     Record(&'a Event),
-    Tool(&'static str, i64, bool),
+    Tool(Sample, bool),
     Context(i64, &'a str, &'a str),
 }
 impl Step<'_> {
-    fn time(self) -> i64 {
+    pub(super) fn time(self) -> i64 {
         match self {
             Self::Record(e) => e.at.timestamp(),
-            Self::Tool(_, t, _) | Self::Context(t, ..) => t,
+            Self::Tool(sample, _) => sample.last,
+            Self::Context(t, ..) => t,
         }
     }
-    fn caption(self) -> &'static str {
+    pub(super) fn caption(self) -> &'static str {
         match self {
             Self::Record(e) => match e.status.as_str() {
                 "fine" => "Review clean",
@@ -36,7 +37,7 @@ impl Step<'_> {
                 "traced" => "Commit link",
                 _ => e.name(),
             },
-            Self::Tool(tool, _, false) => match tool {
+            Self::Tool(Sample { name: tool, .. }, false) => match tool {
                 "Compiling" => "Compiler seen",
                 "Checking code" => "Clippy seen",
                 "Formatting" => "Rustfmt seen",
@@ -44,14 +45,14 @@ impl Step<'_> {
                 "Running Sykli" => "Sykli seen",
                 other => other,
             },
-            Self::Tool(tool, _, true) => tool,
+            Self::Tool(sample, true) => sample.name,
             Self::Context(..) => "In scope",
         }
     }
-    fn problem(self) -> bool {
+    pub(super) fn problem(self) -> bool {
         matches!(self,Self::Record(e) if e.problem())
     }
-    fn detail(self, data: &Snapshot, now: i64) -> (String, String) {
+    pub(super) fn detail(self, data: &Snapshot, now: i64) -> (String, String) {
         let age = ago(now.saturating_sub(self.time()));
         match self {
             Self::Record(e) => {
@@ -65,8 +66,10 @@ impl Step<'_> {
                 };
                 (text, format!("{}  /  {age}", e.repo))
             }
-            Self::Tool(tool, _, true) => (tool.into(), "Running now".into()),
-            Self::Tool(tool, _, false) => (format!("Last: {tool}"), format!("Last seen {age}")),
+            Self::Tool(sample, true) => (sample.name.into(), "Running now".into()),
+            Self::Tool(sample, false) => {
+                (format!("Last: {}", sample.name), format!("Last seen {age}"))
+            }
             Self::Context(_, repo, subject) => (
                 format!("In scope: {subject}"),
                 format!("{repo} commit  /  {age}"),
@@ -82,7 +85,7 @@ pub(super) fn steps<'a>(w: &'a Worker, id: &str, data: &'a Snapshot) -> Vec<Step
         .samples
         .iter()
         .enumerate()
-        .map(|(i, &(t, name))| Step::Tool(name, t, i + 1 == w.samples.len() && w.running.is_some()))
+        .map(|(i, &sample)| Step::Tool(sample, i + 1 == w.samples.len() && w.running.is_some()))
         .collect();
     let events: Vec<_> = data
         .events
@@ -90,19 +93,18 @@ pub(super) fn steps<'a>(w: &'a Worker, id: &str, data: &'a Snapshot) -> Vec<Step
         .filter(|e| {
             e.operation == id && e.kind != "work.started" && e.at.timestamp() >= w.task_since
         })
-        .take(LIMIT + 1)
         .map(Step::Record)
         .collect();
     if events.is_empty()
         && let Some((at, repo, subject)) = &w.nearby
         && *at >= w.task_since
         && w.running.is_none()
-        && w.samples.last().is_none_or(|(t, _)| t <= at)
+        && w.samples.last().is_none_or(|s| s.last <= *at)
     {
         stops.push(Step::Context(*at, repo, subject));
     }
     stops.extend(events.into_iter().rev());
-    stops.sort_by_key(|s| (matches!(s, Step::Tool(_, _, true)), s.time()));
+    stops.sort_by_key(|s| (matches!(s, Step::Tool(_, true)), s.time()));
     stops
 }
 
@@ -115,8 +117,8 @@ fn poster() -> impl IntoElement {
             let height = f32::from(bounds.size.height);
             let at = |x: f32, y: f32| bounds.origin + point(px(x * width), px(y * height));
             // The landscape scales with the window; the sun stays circular.
-            let r = height * 0.45;
-            let sun = at(0.74, 0.47);
+            let r = height * 0.49;
+            let sun = at(0.74, 0.50);
             window.paint_quad(
                 fill(
                     Bounds::new(sun - point(px(r), px(r)), size(px(r * 2.), px(r * 2.))),
@@ -135,6 +137,16 @@ fn poster() -> impl IntoElement {
                     window.paint_path(p, rgb(color));
                 }
             };
+            // Horizontal sky cuts and a folded ridge behind the express.
+            for i in 0..3 {
+                let y = 0.25 + i as f32 * 0.06;
+                let x = 0.71 - i as f32 * 0.025;
+                polygon(&[(x, y), (1., y), (1., y + 0.016), (x, y + 0.016)], STOCK);
+                polygon(
+                    &[(0.83, y), (1., y), (1., y + 0.016), (0.83, y + 0.016)],
+                    INK,
+                );
+            }
             polygon(&[(0., 0.64), (0.22, 0.06), (0.44, 0.64)], BLUE);
             polygon(&[(0.22, 0.06), (0.44, 0.64), (0.29, 0.64)], 0x10327c);
             polygon(&[(0.29, 0.64), (0.46, 0.20), (0.63, 0.64)], GOLD);
@@ -170,10 +182,10 @@ fn poster() -> impl IntoElement {
     .size_full()
 }
 
-pub(super) fn header(cx: &mut Context<Leon>) -> Div {
+pub(super) fn header(cx: &mut Context<Leon>, open: bool) -> Div {
     row()
         .mx_8()
-        .h(px(134.))
+        .h(px(136.))
         .flex_none()
         .gap_6()
         .child(
@@ -191,16 +203,30 @@ pub(super) fn header(cx: &mut Context<Leon>) -> Div {
                     row()
                         .justify_between()
                         .child(label("NOW  /  THIS MAC", MUTED))
-                        .child(button("history", "HISTORY  →", false, cx, |v| {
-                            v.switch(Tab::Briefing)
-                        })),
+                        .child(button(
+                            "history",
+                            if open {
+                                "←  ALL AGENTS"
+                            } else {
+                                "HISTORY  →"
+                            },
+                            false,
+                            cx,
+                            move |v| {
+                                if open {
+                                    v.drill = None;
+                                } else {
+                                    v.switch(Tab::Briefing)
+                                }
+                            },
+                        )),
                 ),
         )
-        .child(div().flex_1().h(px(112.)).child(poster()))
+        .child(div().flex_1().h(px(128.)).child(poster()))
 }
 
 // The same cut-out marks the agent and the departure point, even in grayscale.
-fn mark(window: &mut Window, center: Point<Pixels>, line: usize, color: u32) {
+pub(super) fn mark(window: &mut Window, center: Point<Pixels>, line: usize, color: u32) {
     let p = |x, y| center + point(px(x), px(y));
     let mut shape = PathBuilder::fill();
     let points = match line % 4 {
@@ -228,7 +254,14 @@ fn mark(window: &mut Window, center: Point<Pixels>, line: usize, color: u32) {
     }
 }
 
-fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
+fn track(
+    w: &Worker,
+    steps: &[Step<'_>],
+    color: u32,
+    id: &str,
+    cx: &mut Context<Leon>,
+    selected: Option<&detail::Key>,
+) -> Div {
     // Anchor start, task and latest at the same positions on every line.
     let omitted = steps.len() > LIMIT;
     let recent = &steps[steps.len().saturating_sub(LIMIT)..];
@@ -262,7 +295,7 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
             for (i, pair) in marks.windows(2).enumerate() {
                 let (a, b) = (pair[0], pair[1]);
                 let dashed = !a.2 || !b.2 || (i == 1 && omitted);
-                let mut path = PathBuilder::stroke(px(if dashed { 3. } else { 7. }));
+                let mut path = PathBuilder::stroke(px(if dashed { 3. } else { 9. }));
                 if dashed {
                     path = path.dash_array(&[px(11.), px(7.)]);
                 }
@@ -270,6 +303,16 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
                 path.line_to(at(b.0));
                 if let Ok(p) = path.build() {
                     window.paint_path(p, rgb(if dashed { MUTED } else { color }));
+                }
+                if !dashed {
+                    let center = at((a.0 + b.0) * 0.5);
+                    let mut chevron = PathBuilder::stroke(px(2.5));
+                    chevron.move_to(center - point(px(3.), px(5.)));
+                    chevron.line_to(center + point(px(2.), px(0.)));
+                    chevron.line_to(center + point(px(-3.), px(5.)));
+                    if let Ok(path) = chevron.build() {
+                        window.paint_path(path, rgb(STOCK));
+                    }
                 }
             }
             for (i, &(x, _, known, problem)) in marks.iter().enumerate() {
@@ -326,7 +369,16 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
     .absolute()
     .size_full();
     let mut rail = div().relative().h(px(43.)).flex_none().child(line);
-    for (x, word, known, problem) in stops {
+    for (index, (x, word, known, problem)) in stops.into_iter().enumerate() {
+        let key = match index {
+            0 => detail::Key::Start,
+            1 => detail::Key::Task,
+            i => recent
+                .get(i - 2)
+                .map_or(detail::Key::Latest, |s| detail::Key::of(*s)),
+        };
+        let active = selected == Some(&key);
+        let drill = Drill::new(id, w, key);
         let text = if omitted && x == 0.25 {
             format!("{word} …")
         } else {
@@ -337,12 +389,23 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
                 .absolute()
                 .left(relative(x - 0.07))
                 .w(relative(0.14))
-                .top(px(27.))
+                .top_0()
+                .h_full()
+                .pt(px(27.))
+                .id((SharedString::from(id.to_string()), index))
+                .cursor_pointer()
+                .hover(|s| s.border_b_2().border_color(rgb(color)))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.drill = Some(drill.clone());
+                    cx.notify();
+                }))
                 .text_center()
                 .child(
                     label(
                         text,
-                        if problem {
+                        if active {
+                            STOCK
+                        } else if problem {
                             RUST
                         } else if known {
                             INK
@@ -350,6 +413,7 @@ fn track(w: &Worker, steps: &[Step<'_>], color: u32) -> Div {
                             MUTED
                         },
                     )
+                    .when(active, |s| s.bg(rgb(INK)))
                     .font_weight(FontWeight::MEDIUM),
                 ),
         );
@@ -367,11 +431,24 @@ pub(super) fn headings() -> Div {
         .child(div().w(relative(0.20)).child(label("AGENT", STOCK)))
         .child(div().w(relative(0.47)).child(label("TASK", STOCK)))
         .child(label("LATEST STEP", STOCK))
+        .child(div().flex_1())
+        .child(label("SELECT A STOP   ↓", STOCK))
 }
 
-pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
+pub(super) fn color(w: &Worker) -> u32 {
+    [BLUE, RED, TEAL, 0x844995][w.line_no % 4]
+}
+pub(super) fn lane(
+    w: &Worker,
+    id: &str,
+    data: &Snapshot,
+    now: i64,
+    cx: &mut Context<Leon>,
+    selected: Option<&detail::Key>,
+) -> Div {
+    let open = Drill::new(id, w, detail::Key::Latest);
     let number = w.line_no;
-    let color = [BLUE, RED, TEAL, 0x844995][w.line_no % 4];
+    let color = color(w);
     let stops = steps(w, id, data);
     let latest = stops.last().copied();
     let (step, mut status) = latest
@@ -404,6 +481,7 @@ pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
         div()
             .text_size(px(21.))
             .line_height(px(26.))
+            .when(selected.is_some(), |s| s.line_clamp(2))
             .font_weight(FontWeight::MEDIUM)
             .child(s)
     };
@@ -418,6 +496,13 @@ pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
         .child(
             row()
                 .items_start()
+                .id(SharedString::from(format!("agent-{id}")))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xebe6d7)))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.drill = Some(open.clone());
+                    cx.notify();
+                }))
                 .child(
                     col()
                         .w(relative(0.20))
@@ -427,11 +512,11 @@ pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
                             row()
                                 .gap_2()
                                 .child(
-                                    div().size(px(26.)).flex_none().child(
+                                    div().size(px(33.)).bg(rgb(color)).flex_none().child(
                                         canvas(
                                             |_, _, _| (),
                                             move |bounds, _, window, _| {
-                                                mark(window, bounds.center(), number, color);
+                                                mark(window, bounds.center(), number, STOCK);
                                             },
                                         )
                                         .size_full(),
@@ -456,7 +541,8 @@ pub(super) fn lane(w: &Worker, id: &str, data: &Snapshot, now: i64) -> Div {
                         .gap_1()
                         .child(text(step).text_color(rgb(accent)))
                         .child(label(status, MUTED)),
-                ),
+                )
+                .child(title("↗").text_size(px(24.)).text_color(rgb(color))),
         )
-        .child(track(w, &stops, color))
+        .child(track(w, &stops, color, id, cx, selected))
 }

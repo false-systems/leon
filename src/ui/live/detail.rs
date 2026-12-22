@@ -1,0 +1,638 @@
+use super::*;
+use route::{STOCK, Step};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::ui) enum Key {
+    Latest,
+    Start,
+    Task,
+    Record(String, String),
+    Tool(i64, &'static str),
+    Context(i64, String, String),
+}
+
+impl Key {
+    pub(super) fn of(s: Step<'_>) -> Self {
+        match s {
+            Step::Record(e) => Self::Record(e.repo.clone(), e.id.clone()),
+            Step::Tool(t, _) => Self::Tool(t.first, t.name),
+            Step::Context(t, r, subject) => Self::Context(t, r.into(), subject.into()),
+        }
+    }
+    fn matches(&self, s: Step<'_>) -> bool {
+        match (self, s) {
+            (Self::Record(repo, id), Step::Record(e)) => repo == &e.repo && id == &e.id,
+            (Self::Tool(at, name), Step::Tool(t, _)) => *at == t.first && *name == t.name,
+            (Self::Context(t, r, a), Step::Context(at, repo, subject)) => {
+                *t == at && r == repo && a == subject
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct Drill {
+    id: String,
+    since: i64,
+    task: String,
+    declared: bool,
+    key: Key,
+    scroll: ScrollHandle,
+}
+
+impl Drill {
+    pub(super) fn new(id: &str, w: &Worker, key: Key) -> Self {
+        Self {
+            id: id.into(),
+            since: w.task_since,
+            task: w.task.clone(),
+            declared: w.declared,
+            key,
+            scroll: ScrollHandle::new(),
+        }
+    }
+    fn worker<'a>(&self, b: &'a Board) -> Option<&'a Worker> {
+        b.rows.get(&self.id).filter(|w| {
+            w.task_since == self.since && w.task == self.task && w.declared == self.declared
+        })
+    }
+}
+
+impl<F> Leon<F> {
+    pub(in crate::ui) fn route_key(&mut self, key: &str) -> bool {
+        if key == "escape" || key == "l" {
+            self.drill = None;
+            return true;
+        }
+        let Some(board) = &self.board else {
+            return false;
+        };
+        match key {
+            "enter" | "left" | "right" => {
+                let rows = board.ordered();
+                if rows.is_empty() {
+                    return false;
+                }
+                let pos = self
+                    .drill
+                    .as_ref()
+                    .and_then(|d| rows.iter().position(|(id, _)| **id == d.id));
+                let i = match (key, pos) {
+                    ("left", Some(i)) => (i + rows.len() - 1) % rows.len(),
+                    ("right", Some(i)) => (i + 1) % rows.len(),
+                    (_, Some(i)) => i,
+                    _ => 0,
+                };
+                let (id, w) = rows[i];
+                self.drill = Some(Drill::new(id, w, Key::Latest));
+            }
+            "up" | "down" => {
+                let Some(d) = &mut self.drill else {
+                    return false;
+                };
+                let Some(w) = d.worker(board) else {
+                    return false;
+                };
+                let steps = route::steps(w, &d.id, &self.data);
+                let keys: Vec<_> = steps
+                    .iter()
+                    .rev()
+                    .copied()
+                    .map(Key::of)
+                    .chain([Key::Task, Key::Start])
+                    .collect();
+                let current = if d.key == Key::Latest && !steps.is_empty() {
+                    Some(0)
+                } else {
+                    keys.iter().position(|k| k == &d.key)
+                };
+                let next = match current {
+                    Some(i) if key == "up" => i.saturating_sub(1),
+                    Some(i) => (i + 1).min(keys.len() - 1),
+                    None => 0,
+                };
+                d.key = keys[next].clone();
+                d.scroll.scroll_to_item(next);
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn open_record(&mut self, d: &Drill) {
+        let Some(w) = self.board.as_ref().and_then(|b| d.worker(b)) else {
+            return;
+        };
+        if let Some(i) = self.data.events.iter().position(|e| {
+            e.operation == d.id
+                && e.at.timestamp() >= w.task_since
+                && d.key.matches(Step::Record(e))
+        }) {
+            self.switch(Tab::All);
+            self.follow(i);
+        }
+    }
+}
+
+fn stamp(time: i64) -> String {
+    chrono::DateTime::from_timestamp(time, 0)
+        .map(|t| t.format("%d %b  %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "Time unavailable".into())
+}
+
+// Compare like with like. A new review is not a check result, nor does
+// a check on a different commit explain what happened to this one.
+fn later_result<'a>(event: &Event, data: &'a Snapshot) -> Option<&'a Event> {
+    if event.operation.is_empty()
+        || !matches!(event.kind.as_str(), "check.finished" | "review.verdict")
+    {
+        return None;
+    }
+    let mut later = data.events.iter().filter(|e| {
+        e.repo == event.repo
+            && e.operation == event.operation
+            && e.kind == event.kind
+            && e.at > event.at
+            && e.commit == event.commit
+            && e.tree == event.tree
+            && (!event.commit.is_empty() || !event.tree.is_empty())
+    });
+    let first = later.next()?;
+    if later.any(|e| e.at == first.at && e.status != first.status) {
+        return None;
+    }
+    Some(first)
+}
+
+fn explain(step: Step<'_>) -> &'static str {
+    match step {
+        Step::Record(e) => e.explanation(),
+        Step::Tool(_, true) => "Leon saw this tool running under the agent. No outcome is implied.",
+        Step::Tool(_, false) => {
+            "The tool was running at this observation. Its exit status was not recorded here."
+        }
+        Step::Context(..) => {
+            "This commit is in a checkout the agent named. It isn't linked to this session and may be someone else's work."
+        }
+    }
+}
+
+// A magnified version of the signal at the selected stop. Never put a
+// pass mark on a sampled process, a commit link, or a scoped Git tip.
+fn signal(step: Option<Step<'_>>, line: usize, color: u32) -> impl IntoElement {
+    let problem = step.is_some_and(Step::problem);
+    let pass = matches!(step,Some(Step::Record(e)) if matches!(e.status.as_str(),"passed"|"fine"));
+    let ink = if problem {
+        0xd8371e
+    } else if pass {
+        0x007564
+    } else {
+        color
+    };
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let p = |x, y| bounds.origin + point(px(x), px(y));
+            for y in [10., 34., 58.] {
+                window.paint_quad(fill(
+                    Bounds::new(p(0., y), size(px(56.), px(10.))),
+                    rgb(INK),
+                ));
+            }
+            let disc = |radius: f32, c| {
+                fill(
+                    Bounds::new(
+                        p(56. - radius, 39. - radius),
+                        size(px(2. * radius), px(2. * radius)),
+                    ),
+                    rgb(c),
+                )
+                .corner_radii(px(radius))
+            };
+            window.paint_quad(disc(39., STOCK));
+            window.paint_quad(disc(34., ink));
+            if problem || pass {
+                let mut glyph = PathBuilder::stroke(px(7.));
+                if problem {
+                    glyph.move_to(p(43., 26.));
+                    glyph.line_to(p(69., 52.));
+                    glyph.move_to(p(69., 26.));
+                    glyph.line_to(p(43., 52.));
+                } else {
+                    glyph.move_to(p(38., 39.));
+                    glyph.line_to(p(51., 51.));
+                    glyph.line_to(p(74., 27.));
+                }
+                if let Ok(path) = glyph.build() {
+                    window.paint_path(path, rgb(STOCK));
+                }
+            } else {
+                route::mark(window, p(56., 39.), line, STOCK);
+            }
+        },
+    )
+    .size_full()
+}
+
+// One ticket, one observation. Keep timestamps and the source visible alongside the claim.
+fn ticket(
+    w: &Worker,
+    focus: &Drill,
+    step: Option<Step<'_>>,
+    data: &Snapshot,
+    now: i64,
+    cx: &mut Context<Leon>,
+) -> Div {
+    let mut link = None;
+    let (source, headline, note) = match &focus.key {
+        Key::Start => (
+            format!("SESSION   /   {}", stamp(w.started)),
+            format!("{} opened in {}", w.agent, w.place),
+            format!(
+                "{} · An open session can be idle.\nSession {}",
+                w.state, focus.id
+            ),
+        ),
+        Key::Task => (
+            if w.declared {
+                "DECLARED TASK"
+            } else {
+                "SESSION CONTEXT"
+            }
+            .to_owned(),
+            w.task.clone(),
+            if w.declared {
+                "This is the agent’s stated goal. The steps show what was actually observed."
+            } else {
+                "No explicit task was declared. A role, branch or session name can provide context."
+            }
+            .to_owned(),
+        ),
+        Key::Latest => (
+            "SESSION ACTIVITY".into(),"No step reported".into(),
+            "No tool activity or linked result is visible for this task. An open session alone does not establish progress.".into()
+        ),
+        _ if step.is_none() => (
+            "NO LONGER VISIBLE".into(),
+            "This step is no longer available.".into(),
+            "Choose another stop or follow the latest activity.".into(),
+        ),
+        _ => {
+            let s = step.unwrap();
+            let (headline, _) = s.detail(data, now);
+            let mut note = explain(s).to_owned();
+            let source = match s {
+                Step::Record(e) => {
+                    link = Some(focus.clone());
+                    if let Some(newer)=later_result(e,data){
+                        let revision=if e.commit.is_empty(){"same files"}else{"same commit"};
+                        note.push_str(&format!("\nLater on the {revision}: {} · {}",Step::Record(newer).caption(),stamp(newer.at.timestamp())));
+                    }
+                    let subject = data.subjects.get(e).filter(|_| e.kind != "session.traced");
+                    if let Some(title) = subject {
+                        note.push_str(&format!("\n{title}"));
+                    }
+                    format!(
+                        "{}   /   {}   /   {}",
+                        e.source.to_uppercase(),
+                        e.repo,
+                        e.summary()
+                    )
+                }
+                Step::Tool(t, _) => format!("LOCAL TOOL   /   First seen {}", stamp(t.first)),
+                Step::Context(_, repo, _) => format!("GIT   /   {repo}"),
+            };
+            (format!("{source}\n{}", stamp(s.time())), headline, note)
+        }
+    };
+    let mut body = col()
+        .flex_1()
+        .min_w_0()
+        .gap_3()
+        .child(
+            row()
+                .gap_4()
+                .child(div().w(px(96.)).h(px(78.)).flex_none().child(signal(
+                    step,
+                    w.line_no,
+                    route::color(w),
+                )))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(label(source, MUTED))
+                        .child(
+                            div()
+                                .text_size(px(26.))
+                                .line_height(px(30.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(headline),
+                        ),
+                ),
+        )
+        .child(div().text_size(px(16.)).line_height(px(22.)).child(note));
+    if let Some(target) = link {
+        body = body.child(row().child(button(
+            "event-link",
+            "OPEN RECORD  →",
+            false,
+            cx,
+            move |v| v.open_record(&target),
+        )));
+    }
+    if !w.scope.is_empty() {
+        let places = w.scope.join("   ·   ");
+        body = body.child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .child(label("DECLARED SCOPE", MUTED))
+                .child(div().mt_1().text_size(px(14.)).child(places)),
+        );
+    }
+    body
+}
+
+pub(super) fn page(d: &Drill, board: &Board, data: &Snapshot, cx: &mut Context<Leon>) -> Div {
+    let mut body = col().mx_8().flex_1().min_h_0();
+    let Some(w) = d.worker(board) else {
+        let text = if board.rows.contains_key(&d.id) {
+            "The task changed. Return to the board to see the new route."
+        } else {
+            "Session no longer visible. It may have ended or its report is unavailable."
+        };
+        return body.child(title(text)).child(row().child(button(
+            "back-to-board",
+            "←  ALL AGENTS",
+            false,
+            cx,
+            |v| v.drill = None,
+        )));
+    };
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+    let steps = route::steps(w, &d.id, data);
+    let mut focus = d.clone();
+    if d.key == Key::Latest {
+        focus.key = steps.last().copied().map_or(Key::Latest, Key::of);
+    }
+    let picked = steps.iter().copied().find(|s| focus.key.matches(*s));
+    let color = route::color(w);
+    body = body.child(route::headings().mx_0()).child(route::lane(
+        w,
+        &d.id,
+        data,
+        now,
+        cx,
+        Some(&focus.key),
+    ));
+    if !board.gaps.is_empty() || !data.incomplete.is_empty() {
+        body = body.child(label(
+            "Partial coverage · see All agents for missing sources",
+            RUST,
+        ));
+    }
+    let top = row()
+        .flex_none()
+        .h(px(38.))
+        .justify_between()
+        .child(label("STOPS   /   NEWEST FIRST", MUTED))
+        .child(button(
+            "latest",
+            "FOLLOW LATEST",
+            d.key == Key::Latest,
+            cx,
+            |v| {
+                if let Some(d) = &mut v.drill {
+                    d.key = Key::Latest;
+                    d.scroll.scroll_to_item(0);
+                }
+            },
+        ));
+    let mut list = col()
+        .id("route-log")
+        .min_h_0()
+        .flex_1()
+        .overflow_y_scroll()
+        .track_scroll(&d.scroll);
+    let stops = steps
+        .iter()
+        .rev()
+        .map(|&s| {
+            let (_, status) = s.detail(data, now);
+            (Key::of(s), s.caption(), status, s.problem())
+        })
+        .chain([
+            (Key::Task, "Task", w.place.clone(), false),
+            (Key::Start, "Opened", stamp(w.started), false),
+        ]);
+    for (i, (key, name, detail, problem)) in stops.enumerate() {
+        let active = focus.key == key;
+        let target = Drill { key, ..d.clone() };
+        let fg = if active {
+            STOCK
+        } else if problem {
+            RUST
+        } else {
+            INK
+        };
+        list = list.child(
+            row()
+                .id(("stop", i))
+                .cursor_pointer()
+                .flex_none()
+                .h(px(60.))
+                .gap_3()
+                .bg(rgb(if active { INK } else { STOCK }))
+                .when(!active, |s| s.hover(|s| s.bg(rgb(0xe9e3d3))))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.drill = Some(target.clone());
+                    cx.notify();
+                }))
+                .child(
+                    col()
+                        .ml_4()
+                        .w(px(20.))
+                        .h_full()
+                        .items_center()
+                        .child(div().w(px(5.)).flex_1().bg(rgb(color)))
+                        .child(
+                            div()
+                                .size(px(19.))
+                                .rounded_full()
+                                .border_4()
+                                .border_color(rgb(if active { STOCK } else { color }))
+                                .bg(rgb(if active { color } else { STOCK })),
+                        )
+                        .child(div().w(px(5.)).flex_1().bg(rgb(color))),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(title(name).text_color(rgb(fg)))
+                        .child(label(detail, if active { STOCK } else { MUTED }).truncate()),
+                ),
+        );
+    }
+    let panel = col()
+        .w(relative(0.35))
+        .h_full()
+        .pr_4()
+        .child(top)
+        .child(list);
+    let info = col()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .border_l_1()
+        .border_color(rgb(INK))
+        .child(div().h(px(8.)).flex_none().bg(rgb(color)))
+        .child(
+            col()
+                .id(SharedString::from(format!(
+                    "ticket-{}-{}-{}",
+                    focus.id,
+                    focus.since,
+                    match picked {
+                        Some(Step::Tool(t, _)) => t.first,
+                        Some(s) => s.time(),
+                        None if focus.key == Key::Start => -1,
+                        None => 0,
+                    }
+                )))
+                .overflow_y_scroll()
+                .min_h_0()
+                .flex_1()
+                .p_5()
+                .child(ticket(w, &focus, picked, data, now, cx).flex_none()),
+        );
+    body.child(
+        row()
+            .flex_1()
+            .min_h_0()
+            .items_start()
+            .child(panel)
+            .child(info),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::{Board, Drill, Event, Key, Snapshot, Step, Tab, later_result};
+    use serde_json::json;
+    fn record(t: i64, status: &str) -> Event {
+        Event {
+            repo: "demo".into(),
+            operation: "a".into(),
+            kind: "check.finished".into(),
+            id: format!("event-{t}"),
+            at: chrono::DateTime::from_timestamp(t, 0).unwrap(),
+            status: status.into(),
+            commit: "one".into(),
+            tree: "same".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_later_unambiguous_result_for_the_same_session_and_revision() {
+        let old = record(110, "failed");
+        let later = record(120, "passed");
+        let mut data = Snapshot {
+            events: vec![
+                Event {
+                    repo: "other".into(),
+                    ..record(160, "passed")
+                },
+                Event {
+                    kind: "review.verdict".into(),
+                    ..record(150, "fine")
+                },
+                Event {
+                    operation: "b".into(),
+                    ..record(140, "passed")
+                },
+                Event {
+                    commit: "two".into(),
+                    ..record(130, "passed")
+                },
+                later.clone(),
+                old.clone(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(later_result(&old, &data), Some(&later));
+        assert_eq!(later_result(&later, &data), None);
+        data.events.insert(5, record(120, "blocked"));
+        assert_eq!(later_result(&old, &data), None);
+    }
+
+    fn session() -> Board {
+        let mut board = Board::default();
+        board.ingest("demo",&json!({"coverage":{"status":"available"},"sessions":[
+            {"id":"a","started_at":100,"agent":["codex"],"intent":"Fix tests","pid_check":"alive","liveness":"active"},
+            {"id":"b","started_at":90,"agent":["codex"],"intent":"Other work","pid_check":"alive","liveness":"active"}]}),false);
+        board
+    }
+
+    #[test]
+    fn a_pinned_stop_survives_reordering_and_opens_the_exact_record() {
+        let mut v = crate::ui::tests::view();
+        v.switch(Tab::Live);
+        v.board = Some(session());
+        let failed = record(110, "failed");
+        v.data.events = vec![record(120, "passed"), failed.clone()];
+        assert!(v.route_key("enter"));
+        assert!(v.route_key("down"));
+        let selected = v.drill.clone().unwrap();
+        assert!(selected.key.matches(Step::Record(&failed)));
+        let mut fresh = v.data.clone();
+        fresh.events.insert(
+            0,
+            Event {
+                repo: "other".into(),
+                ..failed.clone()
+            },
+        );
+        fresh.events.insert(0, record(130, "cached"));
+        v.refresh(fresh);
+        v.open_record(&selected);
+        assert!(v.tab == Tab::All);
+        assert_eq!(v.data.events[v.selected.unwrap()], failed);
+        v.switch(Tab::Live);
+        assert!(v.route_key("right"));
+        assert_eq!(v.drill.as_ref().unwrap().id, "b");
+        assert!(v.route_key("escape"));
+        assert!(v.drill.is_none());
+    }
+
+    #[test]
+    fn no_step_selects_task_first_and_same_second_changes_do_not_retarget() {
+        let mut v = crate::ui::tests::view();
+        v.data = Snapshot::default();
+        v.board = Some(session());
+        v.route_key("enter");
+        v.route_key("down");
+        let d = v.drill.as_ref().unwrap();
+        assert!(d.key == Key::Task);
+        let mut b = session();
+        b.rows.get_mut("a").unwrap().task = "Different task".into();
+        assert!(d.worker(&b).is_none());
+    }
+
+    #[test]
+    fn ended_or_retasked_sessions_do_not_retarget_the_stop() {
+        let mut b = session();
+        let d = Drill::new("a", &b.rows["a"], Key::Latest);
+        b.rows.get_mut("a").unwrap().declared = false;
+        assert!(d.worker(&b).is_none());
+        b.rows.get_mut("a").unwrap().declared = true;
+        b.rows.get_mut("a").unwrap().task_since = 130;
+        assert!(d.worker(&b).is_none());
+        b.rows.remove("a");
+        assert!(d.worker(&b).is_none());
+    }
+}
