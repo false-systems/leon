@@ -499,7 +499,7 @@ fn work_row(
             let mut detail = leg.detail;
             if let (Some(snapshot), Some(r)) = (history, &record)
                 && let Some(subject) = r.rows.iter().find_map(|(e, at)| {
-                    (*at == "branch tip")
+                    (*at == records::At::Tip)
                         .then(|| snapshot.subjects.get(e))
                         .flatten()
                 })
@@ -549,7 +549,7 @@ fn work_row(
                                     .w(relative(0.18)),
                             )
                             .child(div().text_size(px(15.)).flex_1().child(e.headline()))
-                            .child(label(at, MUTED))
+                            .child(label(at.label(e, record.tree), MUTED))
                             .child(label("EVENT  →", RUST))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.open_event(&repo, &id);

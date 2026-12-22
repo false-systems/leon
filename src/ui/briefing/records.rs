@@ -1,9 +1,30 @@
 use crate::{brief::Change, event::Event, store::Snapshot};
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum At {
+    Commit,
+    Tip,
+    Files,
+}
+
+impl At {
+    pub fn label(self, event: &Event, tree: &str) -> &'static str {
+        match (self, event.tree.as_str()) {
+            (Self::Files, _) => "same files",
+            (Self::Commit, "") => "commit",
+            (Self::Tip, "") => "branch tip",
+            (Self::Commit, t) if t == tree => "commit · same files",
+            (Self::Tip, t) if t == tree => "branch tip · same files",
+            (Self::Commit, _) => "commit · different files",
+            (Self::Tip, _) => "branch tip · different files",
+        }
+    }
+}
+
 pub(super) struct Records<'a> {
-    pub rows: Vec<(&'a Event, &'static str)>,
+    pub rows: Vec<(&'a Event, At)>,
     pub partial: bool,
-    tree: &'a str,
+    pub tree: &'a str,
 }
 
 impl<'a> Records<'a> {
@@ -11,11 +32,11 @@ impl<'a> Records<'a> {
         let mut rows = vec![];
         for e in data.events.iter().filter(|e| e.repo == repo) {
             let at = if !e.commit.is_empty() && e.commit == change.id {
-                "commit"
+                At::Commit
             } else if !e.commit.is_empty() && change.merged_tip.as_ref() == Some(&e.commit) {
-                "branch tip"
+                At::Tip
             } else if !e.tree.is_empty() && e.tree == change.tree {
-                "same files"
+                At::Files
             } else {
                 continue;
             };
@@ -29,14 +50,7 @@ impl<'a> Records<'a> {
     }
 
     pub fn primary(&self) -> Option<&'a Event> {
-        self.rows
-            .iter()
-            .min_by_key(|(_, at)| match *at {
-                "commit" => 0,
-                "branch tip" => 1,
-                _ => 2,
-            })
-            .map(|(e, _)| *e)
+        self.rows.iter().min_by_key(|(_, at)| *at).map(|(e, _)| *e)
     }
 
     // Only the same tree counts. A merge can change the reviewed branch tip.
@@ -112,6 +126,8 @@ mod tests {
         });
         let r = Records::read(&data, "a", &c);
         assert_eq!(r.primary().unwrap().commit, "tip");
+        let (e, at) = r.rows[1];
+        assert_eq!(at.label(e, r.tree), "branch tip · different files");
         assert_eq!(r.result("review.verdict"), "—");
         data.events.push(Event {
             status: "cached".into(),
