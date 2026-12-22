@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "5509cdc482b97527e42e7c8b85c6c7546744b583",
+  "head": "11d2618d5b75d4f49d0ac813ba9eaef71184ee70",
+  "base": "5429db1754519334453aee1b69df4c645f243b29",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/ui/briefing.rs:194 An unrelated historical event gap, such as Ohjaa exceeding the 200-file scan limit, makes Leon report incomplete branch status even when every Sykli branch report is complete."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797947878,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "5e027316b6e59b8c308f9936d4c3a9e7b0ead739"
+}
