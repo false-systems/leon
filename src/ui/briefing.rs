@@ -90,7 +90,6 @@ impl State {
     fn finish_import(&mut self, result: Result<crate::linux::Laptop, String>) {
         match result {
             Ok(laptop) => {
-                self.error = None;
                 self.laptop = Some(laptop);
                 self.show_linux = true;
                 self.reset();
@@ -108,6 +107,7 @@ impl State {
     }
 
     fn reset(&mut self) {
+        self.error = None;
         self.select(Focus::Overview);
     }
 
@@ -652,7 +652,9 @@ mod tests {
         state.finish_import(Err("invalid file".into()));
         assert_eq!(state.scroll.offset(), gpui::Point::default());
         assert_eq!(state.error.as_deref(), Some("invalid file"));
-        assert_eq!(state.laptop.unwrap().host, "old");
+        assert_eq!(state.laptop.as_ref().unwrap().host, "old");
+        state.refresh();
+        assert!(state.error.is_none());
     }
 
     #[test]
