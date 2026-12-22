@@ -45,6 +45,7 @@ fn stations(r: &Repo, linux: bool) -> [Station; 3] {
 
 mod express;
 mod rail;
+mod records;
 
 fn track(data: &Brief, repo: &Repo, linux: bool) -> ([Station; 3], bool) {
     let mut gates = stations(repo, linux);
@@ -129,17 +130,17 @@ impl State {
 }
 
 impl<F> Leon<F> {
-    fn open_history(&mut self, repo: &str, commit: &str, tip: Option<&str>) {
-        self.switch(Tab::All);
-        self.repo = Some(repo.to_owned());
-        self.reset_filter();
-        let find = |id: &str| {
-            self.data
-                .events
-                .iter()
-                .position(|e| e.repo == repo && !id.is_empty() && e.commit == id)
-        };
-        if let Some(i) = find(commit).or_else(|| tip.and_then(find)) {
+    fn open_event(&mut self, repo: &str, id: &str) {
+        // The store may have refreshed since the user saw the row.
+        if let Some(i) = self
+            .data
+            .events
+            .iter()
+            .position(|e| e.repo == repo && e.id == id)
+        {
+            self.switch(Tab::All);
+            self.repo = Some(repo.to_owned());
+            self.reset_filter();
             self.follow(i);
         }
     }
@@ -227,7 +228,10 @@ impl Leon {
                 .incomplete
                 .iter()
                 .any(|r| r != "Ohjaa home" && !data.repos.iter().any(|repo| repo.name == *r));
-        let partial = !data.warnings.is_empty() || missing || data.repos.is_empty();
+        let partial = !data.warnings.is_empty()
+            || !history_warnings.is_empty()
+            || missing
+            || data.repos.is_empty();
         let focus = self.brief.focus;
         let selected = match focus {
             Focus::Checkout(i) => data.repos.get(i),
@@ -330,7 +334,7 @@ impl Leon {
                 .flex_1()
                 .min_h_0()
                 .child(header.mx_8())
-                .child(body.child(express::page(data, partial, linux, &self.brief, cx)));
+                .child(body.child(express::page(data, partial, linux, self, cx)));
         }
         if let Some(repo) = selected {
             body = body.child(
@@ -375,11 +379,9 @@ impl Leon {
             for (j, change) in repo.changes.iter().enumerate() {
                 let name = repo.name.clone();
                 let id = change.id.clone();
-                let tip = change.merged_tip.clone();
-                let matched = !linux
-                    && self.data.events.iter().any(|e| {
-                        e.repo == name && (e.commit == id || tip.as_ref() == Some(&e.commit))
-                    });
+                let matched = (!linux)
+                    .then(|| records::Records::read(&self.data, &name, change).primary())
+                    .flatten();
                 let line = row()
                     .gap_3()
                     .py_1()
@@ -393,14 +395,15 @@ impl Leon {
                             .min_w_0()
                             .child(change.subject.clone()),
                     );
-                if matched {
+                if let Some(event) = matched {
+                    let event_id = event.id.clone();
                     body = body.child(
                         line.id(("change", 3 * i + j))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0xe4ddca)))
                             .child(label("EVENTS  →", RUST))
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                v.open_history(&name, &id, tip.as_deref());
+                                v.open_event(&name, &event_id);
                                 cx.notify();
                             })),
                     );
@@ -579,16 +582,16 @@ mod tests {
     }
 
     #[test]
-    fn follow_the_merged_tip_only_in_the_right_checkout() {
+    fn follow_the_event_only_in_the_right_checkout() {
         let mut v = super::super::tests::view();
         let mut other = v.data.events[2].clone();
         other.repo = "beta".into();
-        let commit = other.commit.clone();
+        let id = other.id.clone();
         v.data.events.insert(0, other);
         v.query = "old search".into();
         v.history(true);
         v.switch(Tab::Briefing);
-        v.open_history("alpha", "merge", Some(&commit));
+        v.open_event("alpha", &id);
         assert_eq!(v.selected, Some(3));
         assert!(v.cutoff.is_none());
         assert_eq!(v.repo.as_deref(), Some("alpha"));

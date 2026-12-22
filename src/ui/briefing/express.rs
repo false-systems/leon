@@ -1,8 +1,10 @@
 use super::*;
 use crate::brief::Change;
 
-const RED: u32 = 0xc43e17;
-const GREEN: u32 = 0x235943;
+const SILVER: u32 = 0xc8c9c6;
+const LIGHT: u32 = 0xfffef9;
+const STOP: u32 = 0xff8061;
+const AMBER: u32 = 0xf6cb80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -15,11 +17,11 @@ enum Outcome {
 impl Outcome {
     fn label(self) -> (&'static str, u32) {
         match self {
-            Self::Done => ("Done", GREEN),
-            Self::Stuck => ("Stuck", RED),
-            Self::Waiting => ("Needs you", RUST),
-            Self::Open => ("Open", INK),
-            Self::Unknown => ("Unknown", MUTED),
+            Self::Done => ("Done", LIGHT),
+            Self::Stuck => ("Stuck", STOP),
+            Self::Waiting => ("Needs you", AMBER),
+            Self::Open => ("Open", LIGHT),
+            Self::Unknown => ("Unknown", SILVER),
         }
     }
 }
@@ -29,7 +31,7 @@ struct Leg {
     outcome: Outcome,
     why: String,
     detail: String,
-    checkout: Option<usize>,
+    checkout: Option<(usize, usize)>,
 }
 struct Task {
     text: String,
@@ -127,7 +129,7 @@ fn leg(data: &Brief, i: usize, j: usize) -> Leg {
             why.to_string()
         },
         detail,
-        checkout: Some(i),
+        checkout: Some((i, j)),
     }
 }
 
@@ -236,8 +238,56 @@ fn routes(data: &Brief) -> Vec<Route> {
     list
 }
 
-const STEP: f32 = 47.;
-fn connectors(legs: &[Leg]) -> Div {
+// A continuous pleated backdrop. Keep the brightest folds dark enough
+// for the silver captions, including when a pointer highlights a row.
+fn backdrop() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let mut left = 0.;
+            let mut i = 0;
+            const FOLDS: [(f32, u32); 8] = [
+                (17., 0x161719),
+                (28., 0x38393a),
+                (15., 0x212224),
+                (23., 0x2d2e30),
+                (14., 0x141517),
+                (26., 0x333536),
+                (31., 0x191a1c),
+                (12., 0x2b2c2e),
+            ];
+            while left < w {
+                let (width, color) = FOLDS[i];
+                i = (i + 1) % FOLDS.len();
+                let gradient = linear_gradient(
+                    90.,
+                    linear_color_stop(rgb(color), 0.),
+                    linear_color_stop(rgb(FOLDS[i].1), 1.),
+                );
+                let origin = bounds.origin + point(px(left), px(0.));
+                window.paint_quad(fill(
+                    Bounds::new(origin, size(px(width.min(w - left)), bounds.size.height)),
+                    gradient,
+                ));
+                left += width;
+            }
+            window.paint_quad(fill(
+                bounds,
+                linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(0x0b0b0d00), 0.),
+                    linear_color_stop(rgba(0x070709c0), 1.),
+                ),
+            ));
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+const STEP: f32 = 50.;
+fn connectors(legs: &[Leg], linux: bool) -> Div {
     let outcomes = legs.iter().map(|l| l.outcome).collect::<Vec<_>>();
     div().absolute().size_full().child(
         canvas(
@@ -249,18 +299,23 @@ fn connectors(legs: &[Leg]) -> Div {
                 for (i, outcome) in outcomes.iter().enumerate() {
                     let y = mid + (i as f32 - (outcomes.len() - 1) as f32 * 0.5) * STEP;
                     let (_, color) = outcome.label();
-                    let mut path = PathBuilder::stroke(px(4.));
+                    let mut path = PathBuilder::stroke(px(3.));
                     path.move_to(at(0.319, mid));
-                    path.cubic_bezier_to(at(0.46, y), at(0.393, mid), at(0.386, y));
-                    path.line_to(at(0.48, y));
-                    if let Ok(p) = path.build() {
-                        window.paint_path(p, rgb(INK));
+                    path.cubic_bezier_to(at(0.385, y), at(0.356, mid), at(0.349, y));
+                    if !linux {
+                        path.move_to(at(0.557, y));
+                        path.line_to(at(0.58, y));
+                        path.move_to(at(0.669, y));
+                        path.line_to(at(0.681, y));
                     }
-                    let mut tail = PathBuilder::stroke(px(4.));
+                    if let Ok(p) = path.build() {
+                        window.paint_path(p, rgb(SILVER));
+                    }
+                    let mut tail = PathBuilder::stroke(px(3.));
                     if *outcome == Outcome::Unknown {
                         tail = tail.dash_array(&[px(6.), px(6.)]);
                     }
-                    tail.move_to(at(0.642, y));
+                    tail.move_to(at(if linux { 0.557 } else { 0.77 }, y));
                     tail.line_to(at(0.788, y));
                     if let Ok(p) = tail.build() {
                         window.paint_path(p, rgb(color));
@@ -280,7 +335,7 @@ fn connectors(legs: &[Leg]) -> Div {
                     };
                     circle(10., color);
                     if matches!(outcome, Outcome::Open | Outcome::Unknown) {
-                        circle(7., PAPER);
+                        circle(7., INK);
                     }
                     if *outcome == Outcome::Done {
                         let mut mark = PathBuilder::stroke(px(2.));
@@ -288,13 +343,13 @@ fn connectors(legs: &[Leg]) -> Div {
                         mark.line_to(center + point(px(-1.), px(4.)));
                         mark.line_to(center + point(px(5.), px(-4.)));
                         if let Ok(p) = mark.build() {
-                            window.paint_path(p, rgb(PAPER));
+                            window.paint_path(p, rgb(INK));
                         }
                     } else if matches!(outcome, Outcome::Stuck | Outcome::Waiting) {
                         for x in [-4., 1.] {
                             window.paint_quad(fill(
                                 Bounds::new(center + point(px(x), px(-4.)), size(px(3.), px(8.))),
-                                rgb(PAPER),
+                                rgb(INK),
                             ));
                         }
                     }
@@ -305,69 +360,152 @@ fn connectors(legs: &[Leg]) -> Div {
     )
 }
 
-fn work_row(task: Task, i: usize, open: bool, linux: bool, cx: &mut Context<Leon>) -> Div {
-    let height = (task.legs.len() as f32 * STEP + 18.).max(90.);
+fn station(word: &'static str) -> Div {
+    let color = match word {
+        "Blocking" | "Error" | "Failed" | "Blocked" => STOP,
+        "Mixed" | "Partial" | "Flagged" => AMBER,
+        "—" | "Unknown" => SILVER,
+        _ => LIGHT,
+    };
+    title(word)
+        .text_size(px(14.))
+        .text_color(rgb(color))
+        .text_center()
+        .w(relative(0.25))
+}
+
+fn work_row(
+    task: Task,
+    i: usize,
+    open: bool,
+    data: &Brief,
+    history: Option<&Snapshot>,
+    cx: &mut Context<Leon>,
+) -> Div {
+    let linux = history.is_none();
+    let records = task
+        .legs
+        .iter()
+        .map(|leg| {
+            let (repo, change) = leg.checkout?;
+            let r = &data.repos[repo];
+            Some(records::Records::read(
+                history?,
+                &r.name,
+                r.changes.get(change)?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let height = (task.legs.len() as f32 * STEP + 16.).max(94.);
     let mut group = row()
         .relative()
         .flex_none()
         .min_h(px(height))
-        .child(connectors(&task.legs))
+        .child(connectors(&task.legs, linux))
         .child(
             col()
                 .w(relative(0.30))
+                .pl_6()
                 .flex_none()
                 .py_3()
                 .gap_1()
                 .child(
                     title(task.text.clone())
-                        .text_size(px(22.))
-                        .line_height(px(26.))
+                        .font_family("Futura")
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(px(26.))
+                        .line_height(px(32.))
                         .line_clamp(2),
                 )
                 .when(task.legs.len() > 1, |s| {
-                    s.child(label("SAME BRANCH NAME", MUTED))
+                    s.child(label("SAME BRANCH NAME", SILVER))
                 }),
         );
-    let mut nodes = col().absolute().left(relative(0.49)).w(relative(0.142));
+    let mut nodes = col().absolute().left(relative(0.39)).w(relative(0.38));
     let mut results = col().absolute().left(relative(0.81)).w(relative(0.19));
-    for leg in &task.legs {
+    for (leg, record) in task.legs.iter().zip(&records) {
         let (word, color) = leg.outcome.label();
-        nodes = nodes.child(
-            row()
-                .h(px(STEP))
-                .justify_center()
-                .child(title(leg.node.clone()).text_size(px(17.)).truncate()),
+        let mut line = row().h(px(STEP)).child(
+            title(leg.node.clone())
+                .text_size(px(18.))
+                .text_center()
+                .w(relative(0.44))
+                .truncate(),
         );
+        if !linux {
+            line = line
+                .child(div().w(relative(0.06)))
+                .child(station(
+                    record.as_ref().map_or("—", |r| r.result("check.finished")),
+                ))
+                .child(station(
+                    record.as_ref().map_or("—", |r| r.result("review.verdict")),
+                ));
+        }
+        nodes = nodes.child(line);
         results = results.child(
             col()
                 .h(px(STEP))
                 .justify_center()
                 .child(title(word).text_size(px(19.)).text_color(rgb(color)))
-                .child(label(leg.why.clone(), MUTED).truncate()),
+                .child(label(leg.why.clone(), SILVER).truncate()),
         );
     }
     group = group.child(nodes).child(results);
     let mut block = col()
         .border_b_1()
-        .border_color(rgb(RULE))
+        .border_color(rgba(0xfafaf749))
         .flex_none()
         .child(
             group
                 .id(("task", i))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0xe9e2d3)))
+                .hover(|s| s.bg(rgba(0xfffffa0e)))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.brief.open_row = if open { None } else { Some(i) };
                     cx.notify();
                 })),
         );
     if open {
-        let mut details = col().gap_2().pb_4().pt_2().flex_none();
+        let mut details = col()
+            .gap_2()
+            .py_4()
+            .px_6()
+            .bg(rgb(SLEEVE))
+            .text_color(rgb(INK))
+            .flex_none();
         if let Some(source) = task.reference {
             details = details.child(label(format!("GIT MERGE SOURCE   /   {source}"), MUTED));
         }
-        for leg in task.legs {
+        if let Some(snapshot) = history {
+            let mut note = "Check and review show local history for identical files. A dash means no matching record.".to_owned();
+            let mut checks = records
+                .iter()
+                .flatten()
+                .flat_map(|r| &r.rows)
+                .filter(|(e, _)| e.kind == "check.finished")
+                .peekable();
+            if checks.peek().is_some()
+                && !checks.any(|(e, _)| {
+                    !snapshot.incomplete.contains(&e.repo)
+                        && crate::event::parent(e, &snapshot.events).is_some()
+                })
+            {
+                note.push_str(" No verified link from these checks to a session start.");
+            }
+            details = details.child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(note));
+        }
+        for (leg, record) in task.legs.into_iter().zip(records) {
             let mut detail = leg.detail;
+            if let (Some(snapshot), Some(r)) = (history, &record)
+                && let Some(subject) = r.rows.iter().find_map(|(e, at)| {
+                    (*at == "branch tip")
+                        .then(|| snapshot.subjects.get(e))
+                        .flatten()
+                })
+            {
+                detail = format!("{subject}\n{detail}");
+            }
             if matches!(
                 leg.outcome,
                 Outcome::Stuck | Outcome::Waiting | Outcome::Open
@@ -383,7 +521,7 @@ fn work_row(task: Task, i: usize, open: bool, linux: bool, cx: &mut Context<Leon
                 .flex_none()
                 .child(title(leg.node).w(relative(0.18)))
                 .child(div().text_size(px(16.)).flex_1().min_w_0().child(detail));
-            if let Some(idx) = leg.checkout {
+            if let Some((idx, _)) = leg.checkout {
                 item = item.child(button(
                     ("inspect", idx),
                     "CHECKOUT  →",
@@ -396,6 +534,30 @@ fn work_row(task: Task, i: usize, open: bool, linux: bool, cx: &mut Context<Leon
                 ));
             }
             details = details.child(item);
+            if let Some(record) = record {
+                for (e, at) in record.rows {
+                    let repo = e.repo.clone();
+                    let id = e.id.clone();
+                    details = details.child(
+                        row()
+                            .id(SharedString::from(format!("event-{repo}:{}", e.id)))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xe4ddca)))
+                            .gap_4()
+                            .child(
+                                label(e.at.format("%d %b %H:%M UTC").to_string(), MUTED)
+                                    .w(relative(0.18)),
+                            )
+                            .child(div().text_size(px(15.)).flex_1().child(e.headline()))
+                            .child(label(at, MUTED))
+                            .child(label("EVENT  →", RUST))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.open_event(&repo, &id);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
         }
         block = block.child(details);
     }
@@ -405,9 +567,11 @@ pub(super) fn page(
     data: &Brief,
     partial: bool,
     linux: bool,
-    state: &State,
+    view: &Leon,
     cx: &mut Context<Leon>,
 ) -> Div {
+    let state = &view.brief;
+    let history = (!linux).then_some(&view.data);
     let mut tasks = graph(data);
     let mut proposals = vec![];
     for route in routes(data) {
@@ -432,7 +596,8 @@ pub(super) fn page(
             }],
         });
     }
-    let mut page = col().flex_none().pt_4();
+    let count = tasks.len();
+    let mut page = col().flex_none().pt_2();
     if tasks.is_empty() {
         page = page.child(
             title(if partial {
@@ -444,24 +609,47 @@ pub(super) fn page(
             .py_4(),
         );
     } else {
-        page = page.child(
-            row()
-                .pb_3()
-                .border_b_2()
-                .border_color(rgb(INK))
-                .child(title("Work").text_size(px(34.)).w(relative(0.49)))
-                .child(
-                    label("CONNECTED TO", MUTED)
-                        .w(relative(0.142))
-                        .text_center(),
-                )
-                .child(div().flex_1())
-                .child(label("OUTCOME", MUTED).w(relative(0.19))),
-        );
-    }
-    let count = tasks.len();
-    for (i, task) in tasks.into_iter().enumerate() {
-        page = page.child(work_row(task, i, state.open_row == Some(i), linux, cx));
+        let mut plate = col()
+            .relative()
+            .flex_none()
+            .bg(rgb(INK))
+            .text_color(rgb(LIGHT))
+            .child(backdrop())
+            .child(
+                row()
+                    .pt_3()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(rgba(0xfafaf749))
+                    .child(label("W O R K", LIGHT).pl_6().w(relative(0.39)))
+                    .child(
+                        label("R E P O   /   P R", SILVER)
+                            .w(relative(0.1672))
+                            .text_center(),
+                    )
+                    .when(!linux, |h| {
+                        h.child(div().w(relative(0.0228)))
+                            .child(label("C H E C K", SILVER).w(relative(0.095)).text_center())
+                            .child(
+                                label("R E V I E W", SILVER)
+                                    .w(relative(0.095))
+                                    .text_center(),
+                            )
+                    })
+                    .child(div().flex_1())
+                    .child(label("O U T C O M E", SILVER).w(relative(0.19))),
+            );
+        for (i, task) in tasks.into_iter().enumerate() {
+            plate = plate.child(work_row(
+                task,
+                i,
+                state.open_row == Some(i),
+                data,
+                history,
+                cx,
+            ));
+        }
+        page = page.child(plate);
     }
     if !proposals.is_empty() {
         page = page.child(
@@ -469,8 +657,13 @@ pub(super) fn page(
                 .gap_4()
                 .pt_5()
                 .pb_2()
-                .child(title("Needs you").text_size(px(22.)))
-                .child(label("OHJAA", MUTED)),
+                .child(
+                    title("Needs you")
+                        .text_size(px(23.))
+                        .font_family("Futura")
+                        .font_weight(FontWeight::NORMAL),
+                )
+                .child(div().h(px(1.)).bg(rgb(RULE)).flex_1()),
         );
         for (i, item) in proposals.into_iter().enumerate() {
             let index = count + i;
@@ -483,7 +676,7 @@ pub(super) fn page(
                     .border_t_1()
                     .border_color(rgb(RULE))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xe9e2d3)))
+                    .hover(|s| s.bg(rgb(0xe9e8e4)))
                     .child(label(item.label, MUTED).w(relative(0.18)).truncate())
                     .child(
                         div()
@@ -529,6 +722,7 @@ mod tests {
             status_known: true,
             ahead: Some(0),
             changes: vec![Change {
+                tree: "tree".into(),
                 id: "a".into(),
                 subject: "#42 · fix thing".into(),
                 stamp: "12:30".into(),

@@ -55,6 +55,7 @@ fn parse(v: &Value) -> Option<Laptop> {
         };
         for c in r["changes"].as_array()? {
             repo.changes.push(Change {
+                tree: String::new(),
                 stamp: c["stamp"].as_str()?.into(),
                 id: c["id"].as_str()?.into(),
                 subject: c["subject"].as_str()?.into(),

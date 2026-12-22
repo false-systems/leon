@@ -28,6 +28,7 @@ pub struct Repo {
 pub struct Change {
     pub stamp: String,
     pub id: String,
+    pub tree: String,
     pub subject: String,
     pub merged_tip: Option<String>,
     pub merge_ref: Option<String>,
@@ -35,15 +36,17 @@ pub struct Change {
 
 impl Change {
     fn parse(line: &str) -> Option<Self> {
-        let mut parts = line.splitn(4, '\0');
+        let mut parts = line.splitn(5, '\0');
         let time = chrono::DateTime::from_timestamp(parts.next()?.parse().ok()?, 0)?;
         let id = parts.next()?.to_owned();
+        let tree = parts.next()?.to_owned();
         let merged_tip = parts.next()?.split_whitespace().nth(1).map(str::to_owned);
         let subject = parts.next()?;
         // GitHub's default subject is a remote ref. Show its PR and topic instead.
         let mut change = Self {
             stamp: time.format("%d %b  %H:%M").to_string(),
             id,
+            tree,
             merged_tip,
             merge_ref: None,
             subject: if subject.is_empty() {
@@ -68,7 +71,7 @@ impl Change {
                 .take(200)
                 .collect();
         }
-        Some(change)
+        (!change.tree.is_empty()).then_some(change)
     }
 }
 
@@ -97,7 +100,7 @@ impl Brief {
                     "--no-show-signature",
                     "--first-parent",
                     "-3",
-                    "--format=%ct%x00%H%x00%P%x00%s",
+                    "--format=%ct%x00%H%x00%T%x00%P%x00%s",
                     "HEAD",
                     "--",
                 ])
@@ -357,15 +360,17 @@ mod tests {
     #[test]
     fn only_a_real_merge_retains_the_exact_source_ref() {
         let subject = "Merge pull request #15 from org/fix/app-a";
-        let single = Change::parse(&format!("1\0commit\0a\0{subject}")).unwrap();
-        let merge = Change::parse(&format!("1\0commit\0a b\0{subject}")).unwrap();
+        let single = Change::parse(&format!("1\0commit\0tree\0a\0{subject}")).unwrap();
+        let merge = Change::parse(&format!("1\0commit\0tree\0a b\0{subject}")).unwrap();
+        assert_eq!(single.tree, "tree");
+        assert_eq!(merge.merged_tip.as_deref(), Some("b"));
         assert!(single.merge_ref.is_none());
         assert_eq!(merge.merge_ref.as_deref(), Some("org/fix/app-a"));
     }
 
     fn checkout(id: &str) -> Repo {
         Repo {
-            changes: vec![Change::parse(&format!("1\0{id}\0\0title")).unwrap()],
+            changes: vec![Change::parse(&format!("1\0{id}\0tree\0\0title")).unwrap()],
             ..Default::default()
         }
     }
@@ -380,7 +385,8 @@ mod tests {
         ]});
         b.status(&mut repo, &report);
         assert!(b.decisions.is_empty() && b.blocked.is_empty());
-        repo.changes.push(Change::parse("1\0abc\0\0title").unwrap());
+        repo.changes
+            .push(Change::parse("1\0abc\0tree\0\0title").unwrap());
         report["warnings"] = json!(["could not inspect part of this checkout"]);
         b.status(&mut repo, &report);
         assert!(!repo.status_known);
@@ -412,7 +418,7 @@ mod tests {
     fn changed_checkout_discards_the_old_decision_and_blocker() {
         let mut b = Brief::default();
         let mut repo = Repo {
-            changes: vec![Change::parse("1\0new\0\0change").unwrap()],
+            changes: vec![Change::parse("1\0new\0tree\0\0change").unwrap()],
             ..Default::default()
         };
         b.status(&mut repo, &json!({"warnings":[],"branches":[

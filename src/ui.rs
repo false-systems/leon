@@ -15,6 +15,7 @@ const OXIDE: u32 = 0xc75b36;
 const OCHRE: u32 = 0xd4aa4e;
 const PATINA: u32 = 0x66766d;
 const RUST: u32 = 0x8b3b22;
+const SLEEVE: u32 = 0xf6f5f0;
 
 fn row() -> Div {
     div().flex().flex_row().items_center()
@@ -373,13 +374,52 @@ fn button(
         .flex_none()
         .cursor_pointer()
         .border_b_2()
-        .border_color(rgb(if active { OXIDE } else { PAPER }))
+        .border_color(if active {
+            rgb(OXIDE).into()
+        } else {
+            transparent_black()
+        })
         .hover(|s| s.bg(rgb(0xe4ddca)).border_color(rgb(INK)))
         .child(label(caption, if active { RUST } else { INK }))
         .on_click(cx.listener(move |this, _, _, cx| {
             action(this);
             cx.notify();
         }))
+}
+
+// Two lines of spaced type between the five rules of the record sleeve.
+fn masthead() -> Div {
+    let band = |word: &str, size: f32, lines: usize| {
+        let rules = || {
+            col()
+                .gap(px(7.))
+                .flex_1()
+                .children((0..lines).map(|_| div().h(px(1.)).bg(rgb(0x83837e))))
+        };
+        let lettering = word
+            .chars()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        row()
+            .gap_4()
+            .child(rules())
+            .child(
+                div()
+                    .font_family("Futura")
+                    .text_size(px(size))
+                    .line_height(px(size + 6.))
+                    .child(lettering),
+            )
+            .child(rules())
+    };
+    col()
+        .mx_8()
+        .pt_4()
+        .pb_3()
+        .flex_none()
+        .child(band("FALSE SYSTEMS", 18., 2))
+        .child(band("TRANS–LEON EXPRESS", 29., 3))
 }
 
 impl Leon {
@@ -390,27 +430,32 @@ impl Leon {
         } else {
             "LOCAL".into()
         };
-        let mut head = row()
-            .h(px(64.))
-            .px_4()
-            .gap_1()
-            .border_b_1()
-            .border_color(rgb(INK))
-            .flex_none()
-            .child(div().size(px(14.)).rounded_full().bg(rgb(0xd64016)))
-            .child(
-                div()
-                    .mr_5()
-                    .text_size(px(if self.tab == Tab::Briefing { 25. } else { 34. }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(INK))
-                    .child(if self.tab == Tab::Briefing {
-                        "TRANS–LEON EXPRESS"
-                    } else {
-                        "LEON"
-                    }),
-            )
-            .when(self.tab == Tab::Briefing, |s| s.child(div().flex_1()));
+        let mut head = if self.tab == Tab::Briefing {
+            row()
+                .mx_8()
+                .justify_center()
+                .gap_4()
+                .flex_none()
+                .border_y_1()
+                .border_color(rgb(INK))
+        } else {
+            row()
+                .h(px(64.))
+                .px_4()
+                .gap_1()
+                .border_b_1()
+                .border_color(rgb(INK))
+                .flex_none()
+                .child(div().size(px(14.)).rounded_full().bg(rgb(0xd64016)))
+                .child(
+                    div()
+                        .mr_5()
+                        .text_size(px(34.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK))
+                        .child("LEON"),
+                )
+        };
         for (id, name, tab) in [
             ("briefing", "EXPRESS", Tab::Briefing),
             ("all", "01  TIMELINE", Tab::All),
@@ -429,7 +474,7 @@ impl Leon {
             ));
         }
         if self.tab == Tab::Briefing {
-            return head;
+            return col().flex_none().child(masthead()).child(head);
         }
         head = head.child(div().flex_1());
         if self.tab == Tab::Library {
@@ -817,7 +862,11 @@ impl Render for Leon {
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .bg(rgb(PAPER))
+            .bg(rgb(if self.tab == Tab::Briefing {
+                SLEEVE
+            } else {
+                PAPER
+            }))
             .font_family("Geist")
             .text_color(rgb(INK))
             .text_size(px(13.))

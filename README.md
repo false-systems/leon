@@ -22,10 +22,19 @@ An installed Leon.app opens the same view from Finder.
 ## Read the work
 
 **Express** opens on a graph. Read left to right: recent change → repository
-and pull request → outcome. Select a row to see the records behind it.
+and pull request → recorded checks and review → outcome. Select a row to
+see the branch tip's subject, when available, and open individual events.
 Each checkout contributes its tip. A Git merge naming the same owner and branch
 can also bring in the newest matching merge from another checkout's last three
 commits. This is a shared name, not proof of shared intent or causation.
+
+On this Mac, Check and Review summarize retained events for the exact Git
+tree in that checkout, including checks before commit. These are historical
+results, not current approval. Mixed means outcomes differ; a cached result
+alongside a pass still shows Passed. A dash means no matching record. A
+branch tip with different files can appear in the detail but does not count
+toward the result. A missing session link is not inferred from timing.
+Linux reports never use the Mac's records.
 
 **Done** means the change is in the locally fetched base, not that a larger
 goal is complete. **Stuck** shows a reported blocker. Pending checks are
@@ -57,8 +66,8 @@ a recorded hold show **Not saved**, never an inferred pass.
 import. Timeline, Knowledge and the other tabs always describe the Mac.
 See [Linux instructions](linux/README.md).
 
-Click **Events** to open the matching commit or the merged branch tip in
-that repository. The historical views below are separate from the briefing.
+Click **Events** to open a matching commit, merged branch tip or identical
+file snapshot in that repository.
 
 The left column follows retained events, newest first. **Work** shows events
 with an operation ID, **Signals** shows recorded failures, partial checks and
