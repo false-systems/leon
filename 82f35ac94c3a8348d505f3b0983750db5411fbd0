@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "82f35ac94c3a8348d505f3b0983750db5411fbd0",
+  "head": "8397a5c6d996f949dd3050a8c8076af442907930",
+  "base": "5429db1754519334453aee1b69df4c645f243b29",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/ui/briefing.rs:359 The “Displayed report unchanged” message survives Refresh and switching back to This Mac, so it can describe a different report from the one visible when the import failed."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797949841,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "62ccf817bb797aac0c3e550822e1939657a1aea3"
+}
