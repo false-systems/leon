@@ -68,6 +68,7 @@ struct Leon<F = FocusHandle> {
     searching: bool,
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
     show_gaps: bool,
+    warnings: Vec<String>,
     zoom: f32,
     pan: Point<Pixels>,
     drag: Option<Point<Pixels>>,
@@ -94,9 +95,7 @@ impl<F> Leon<F> {
         let e = &self.data.events[index];
         let complete = !self.data.incomplete.contains(&e.repo);
         // Newest first: a later retry cannot change a historical parent.
-        let start = self
-            .cutoff
-            .map_or(0, |time| self.data.events.partition_point(|e| e.at > time));
+        let start = self.data.history_start(self.cutoff);
         let history = &self.data.events[start..];
         let mut edges: Vec<_> = history
             .iter()
@@ -127,7 +126,8 @@ impl<F> Leon<F> {
                 .position(|e| e.repo == old.repo && e.id == old.id)
         });
         self.data = data;
-        if self.data.gaps.is_empty() {
+        self.warnings = self.data.warnings(self.cutoff);
+        if self.warnings.is_empty() {
             self.show_gaps = false;
         }
         if let Some(i) = keep.filter(|i| self.visible().contains(i)) {
@@ -169,6 +169,7 @@ impl<F> Leon<F> {
             (Some(now), false) => times.filter(|t| *t > now).min(),
             _ => None,
         };
+        self.warnings = self.data.warnings(self.cutoff);
         self.reset_filter();
     }
 }
@@ -254,9 +255,9 @@ fn button(
 
 impl Leon {
     fn top(&self, cx: &mut Context<Self>) -> Div {
-        let partial = !self.data.gaps.is_empty();
+        let partial = !self.warnings.is_empty();
         let badge = if partial {
-            format!("! PARTIAL / {}", self.data.gaps.len())
+            format!("! PARTIAL / {}", self.warnings.len())
         } else {
             "LOCAL".into()
         };
@@ -365,11 +366,7 @@ impl Leon {
         } else {
             format!(
                 "01  /  {}{} EVENTS   ·   UTC",
-                if self.data.gaps.is_empty() {
-                    ""
-                } else {
-                    "≥ "
-                },
+                if self.warnings.is_empty() { "" } else { "≥ " },
                 visible.len()
             )
         };
@@ -483,7 +480,7 @@ impl Leon {
                     .p_5()
                     .gap_3()
                     .child(title("Source warnings"))
-                    .children(self.data.gaps.iter().map(|g| label(g.clone(), OCHRE))),
+                    .children(self.warnings.iter().map(|g| label(g.clone(), OCHRE))),
             );
         }
         let Some(i) = self.selected else {
@@ -707,6 +704,7 @@ impl Render for Leon {
             .child(button("next", "→", false, cx, |s| s.history(false)))
             .child(button("live", "LIVE", self.cutoff.is_none(), cx, |s| {
                 s.cutoff = None;
+                s.warnings = s.data.warnings(None);
                 s.reset_filter();
             }))
             .child(div().flex_1())
@@ -754,6 +752,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
                     let mut view = Leon {
+                        warnings: data.warnings(None),
                         data,
                         selected: None,
                         repo: None,
@@ -826,6 +825,7 @@ mod tests {
             searching: false,
             cutoff: None,
             show_gaps: false,
+            warnings: vec![],
             zoom: 1.,
             pan: Point::default(),
             drag: None,
@@ -844,9 +844,15 @@ mod tests {
             ..v.data.events[1].clone()
         };
         v.data.events.insert(0, duplicate);
+        v.refresh(v.data.clone());
+        assert_eq!(v.warnings.len(), 1);
         assert!(!v.neighbors(3).contains(&(2, Link::Parent)));
-        v.cutoff = Some(now);
+        v.history(true);
+        assert_eq!(v.cutoff, Some(now));
         assert!(v.neighbors(3).contains(&(2, Link::Parent)));
+        assert!(v.warnings.is_empty());
+        v.history(false);
+        assert_eq!(v.warnings.len(), 1);
     }
 
     #[test]

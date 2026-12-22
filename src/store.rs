@@ -82,14 +82,19 @@ impl Snapshot {
         }
     }
 
-    fn validate_links(&mut self) {
-        for e in &self.events {
+    pub fn history_start(&self, cutoff: Option<chrono::DateTime<chrono::Utc>>) -> usize {
+        cutoff.map_or(0, |t| self.events.partition_point(|e| e.at > t))
+    }
+
+    pub fn warnings(&self, cutoff: Option<chrono::DateTime<chrono::Utc>>) -> Vec<String> {
+        let mut gaps = self.gaps.clone();
+        let history = &self.events[self.history_start(cutoff)..];
+        for e in history {
             let expected = !e.parent.is_empty()
                 || (e.kind == "session.traced"
                     && (!e.run.is_empty() || !e.operation.is_empty() || !e.detail.is_empty()));
-            if expected && (self.incomplete.contains(&e.repo) || parent(e, &self.events).is_none())
-            {
-                self.gaps.push(format!(
+            if expected && (self.incomplete.contains(&e.repo) || parent(e, history).is_none()) {
+                gaps.push(format!(
                     "{} · {} UTC: {} link unavailable",
                     e.repo,
                     e.at.format("%m-%d %H:%M:%S"),
@@ -97,6 +102,7 @@ impl Snapshot {
                 ));
             }
         }
+        gaps
     }
 }
 
@@ -156,7 +162,6 @@ impl Sources {
                 .then(a.repo.cmp(&b.repo))
                 .then(a.id.cmp(&b.id))
         });
-        snapshot.validate_links();
         snapshot
     }
 }

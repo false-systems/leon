@@ -54,7 +54,8 @@ fn run() -> Result<i32> {
 }
 
 fn report(data: &Snapshot) -> i32 {
-    for msg in &data.gaps {
+    let warnings = data.warnings(None);
+    for msg in &warnings {
         eprintln!("leon: {msg}");
     }
     for name in &data.repos {
@@ -75,7 +76,7 @@ fn report(data: &Snapshot) -> i32 {
             events.len()
         );
     }
-    if data.gaps.is_empty() {
+    if warnings.is_empty() {
         0
     } else {
         eprintln!("leon: partial coverage");
