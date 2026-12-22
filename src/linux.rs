@@ -61,13 +61,28 @@ fn parse(v: &Value) -> Option<Laptop> {
                 merged_tip: None,
             });
         }
-        repo.status_known &= !repo.branch.is_empty()
-            && !repo.changes.is_empty()
-            && match repo.proof.as_str() {
-                "proven" => true,
-                "none" | "failed" | "conflict" | "pending" => !data.blocked.is_empty(),
-                _ => false,
-            };
+        repo.status_known &= !repo.branch.is_empty() && !repo.changes.is_empty();
+        let expected = match repo.proof.as_str() {
+            "proven" => None,
+            "failed" => Some("checks failed"),
+            "none" => Some("no proof for this commit"),
+            "conflict" => Some("check results conflict"),
+            "pending" => Some("checks pending"),
+            _ => {
+                repo.status_known = false;
+                None
+            }
+        };
+        if let Some(reason) = expected {
+            let prefix = format!("{} / {}: ", repo.name, repo.branch);
+            if !data.blocked.iter().any(|b| {
+                b.strip_prefix(&prefix)
+                    .is_some_and(|s| s.split(" · ").any(|item| item == reason))
+            }) {
+                repo.status_known = false;
+                data.blocked.push(format!("{prefix}{reason}"));
+            }
+        }
         data.repos.push(repo);
     }
     if data.repos.is_empty() {
@@ -86,6 +101,31 @@ fn parse(v: &Value) -> Option<Laptop> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn another_checkout_cannot_supply_a_missing_blocker() {
+        let repos: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                serde_json::json!({
+                    "name":name,"branch":"main","proof":"failed","status_known":true,
+                    "changes":[{"id":"abc","stamp":"22 Dec","subject":"demo"}]
+                })
+            })
+            .collect();
+        let report=parse(&serde_json::json!({"schema":"leon-linux.v1","host":"second","stamp":"2026-12-22  12:45:00 UTC",
+          "decisions":[],"blocked":["one / main: checks failed"],"other":[],"warnings":[],"repos":repos})).unwrap();
+        assert!(report.data.repos[0].status_known);
+        assert!(!report.data.repos[1].status_known);
+        assert!(!report.data.warnings.is_empty());
+        assert!(
+            report
+                .data
+                .blocked
+                .iter()
+                .any(|b| b.starts_with("two / main: "))
+        );
+    }
+
     #[test]
     fn report_cannot_silently_drop_missing_coverage() {
         let mut v = serde_json::json!({"schema":"leon-linux.v1","host":"second","stamp":"2026-12-22  12:45:00 UTC",
