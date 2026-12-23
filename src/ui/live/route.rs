@@ -2,11 +2,13 @@
 use super::*;
 
 pub(super) const LIMIT: usize = 4;
-const BLUE: u32 = 0x164fbb;
-const RED: u32 = 0xde3b22;
-const GOLD: u32 = 0xf5ae13;
-const TEAL: u32 = 0x007564;
-pub(super) const STOCK: u32 = 0xf7f3e8;
+const BLUE: u32 = 0x204c96;
+pub(super) const RED: u32 = 0xbf4125;
+const GOLD: u32 = OCHRE;
+pub(super) const TEAL: u32 = 0x206456;
+pub(super) const STOCK: u32 = PAPER;
+const AGENT: f32 = 0.21;
+const TASK: f32 = 0.46;
 
 #[derive(Clone, Copy)]
 pub(super) enum Step<'a> {
@@ -163,7 +165,7 @@ fn poster() -> impl IntoElement {
             polygon(&[(0., 0.64), (0.22, 0.06), (0.44, 0.64)], BLUE);
             polygon(&[(0.22, 0.06), (0.44, 0.64), (0.29, 0.64)], 0x10327c);
             polygon(&[(0.29, 0.64), (0.46, 0.20), (0.63, 0.64)], GOLD);
-            polygon(&[(0.46, 0.20), (0.63, 0.64), (0.53, 0.64)], 0xe57818);
+            polygon(&[(0.46, 0.20), (0.63, 0.64), (0.53, 0.64)], OXIDE);
             polygon(&[(0., 0.64), (1., 0.64), (1., 1.), (0., 1.)], STOCK);
             // Angular nose, windscreen and a row of windows above the rails.
             polygon(&[(0.54, 0.64), (0.62, 0.46), (1., 0.46), (1., 0.64)], INK);
@@ -252,18 +254,24 @@ pub(super) fn header(
 }
 
 // The same cut-out marks the agent and the departure point, even in grayscale.
-pub(super) fn mark(window: &mut Window, center: Point<Pixels>, line: usize, color: u32) {
-    let p = |x, y| center + point(px(x), px(y));
+pub(super) fn mark(
+    window: &mut Window,
+    center: Point<Pixels>,
+    line: usize,
+    color: u32,
+    scale: f32,
+) {
+    let p = |x: f32, y: f32| center + point(px(x * scale), px(y * scale));
     let mut shape = PathBuilder::fill();
     let points = match line % 4 {
         0 => &[(-10., -10.), (10., -10.), (10., 10.), (-10., 10.)][..],
         1 => {
             window.paint_quad(
                 fill(
-                    Bounds::new(p(-11., -11.), size(px(22.), px(22.))),
+                    Bounds::new(p(-11., -11.), size(px(22. * scale), px(22. * scale))),
                     rgb(color),
                 )
-                .corner_radii(px(11.)),
+                .corner_radii(px(11. * scale)),
             );
             return;
         }
@@ -277,6 +285,94 @@ pub(super) fn mark(window: &mut Window, center: Point<Pixels>, line: usize, colo
     shape.close();
     if let Ok(path) = shape.build() {
         window.paint_path(path, rgb(color));
+    }
+}
+
+// A session keeps its line while the board reorders. Repeat the departure
+// stencil on its plate; the number distinguishes lines after shapes repeat.
+fn plate(w: &Worker, who: String, compact: bool) -> Div {
+    let n = w.line_no;
+    let ink = color(w);
+    let (font, font_size, leading) = match w.agent.chars().count() {
+        0..=6 => ("Futura", 23., 30.),
+        7..=10 => ("Futura", 19., 26.),
+        _ => ("Geist Mono", 14., 20.),
+    };
+    let print = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let block = |x, y, w, h, c| fill(Bounds::new(at(x, y), size(px(w), px(h))), rgb(c));
+            window.paint_quad(block(0., 0., 72., 72., ink));
+            // Three rails meet the large cut-out on the worker module.
+            for y in [22., 33., 44.] {
+                window.paint_quad(block(0., y, 38., 6., INK));
+            }
+            mark(window, at(42., 36.), n, STOCK, 2.1);
+            mark(window, at(42., 36.), n, INK, 0.93);
+            window.paint_quad(block(0., 0., 12., 12., GOLD));
+        },
+    )
+    .size(px(72.))
+    .flex_none();
+    row()
+        .w(relative(AGENT))
+        .flex_none()
+        .bg(rgb(INK))
+        .gap_3()
+        .pr_2()
+        .child(print)
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            label(format!("{:02}", n + 1), GOLD)
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(13.)),
+                        )
+                        .child(div().h(px(1.)).bg(rgb(PATINA)).flex_1()),
+                )
+                .child(
+                    div()
+                        .font_family(font)
+                        .text_size(px(font_size))
+                        .line_height(px(leading))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(STOCK))
+                        .when(compact, |s| s.line_clamp(2))
+                        .child(w.agent.clone()),
+                )
+                .child(label(who, STOCK)),
+        )
+}
+
+// The same verdict at three scales: route, stop list and open ticket.
+pub(super) fn verdict(window: &mut Window, center: Point<Pixels>, r: f32, pass: bool) {
+    window.paint_quad(
+        fill(
+            Bounds::new(center - point(px(r), px(r)), size(px(r * 2.), px(r * 2.))),
+            rgb(if pass { TEAL } else { RED }),
+        )
+        .corner_radii(px(r)),
+    );
+    let mut glyph = PathBuilder::stroke(px(r * 0.23));
+    let p = |x: f32, y: f32| center + point(px(r * x), px(r * y));
+    if pass {
+        glyph.move_to(p(-0.5, 0.));
+        glyph.line_to(p(-0.09, 0.4));
+        glyph.line_to(p(0.52, -0.43));
+    } else {
+        for dy in [0.4, -0.4] {
+            glyph.move_to(p(-0.4, -dy));
+            glyph.line_to(p(0.4, dy));
+        }
+    }
+    if let Ok(path) = glyph.build() {
+        window.paint_path(path, rgb(STOCK));
     }
 }
 
@@ -346,17 +442,11 @@ fn track(
             for (i, &(x, _, known, problem)) in marks.iter().enumerate() {
                 let center = at(x);
                 if i == 0 {
-                    mark(window, center, number, color);
+                    mark(window, center, number, color, 1.);
                     continue;
                 }
                 let last = i + 1 == marks.len();
-                let c = if !known {
-                    MUTED
-                } else if problem {
-                    INK
-                } else {
-                    color
-                };
+                let c = if !known { MUTED } else { color };
                 let mut disc = |radius: f32, ink| {
                     window.paint_quad(
                         fill(
@@ -379,22 +469,7 @@ fn track(
                 };
                 disc(r + 2., STOCK);
                 if problem || pass {
-                    disc(r, if pass { TEAL } else { RED });
-                    let mut glyph = PathBuilder::stroke(px(3.));
-                    let p = |x, y| center + point(px(x), px(y));
-                    if pass {
-                        glyph.move_to(p(-6., 0.));
-                        glyph.line_to(p(-1., 5.));
-                        glyph.line_to(p(6., -5.));
-                    } else {
-                        for dy in [5., -5.] {
-                            glyph.move_to(p(-5., -dy));
-                            glyph.line_to(p(5., dy));
-                        }
-                    }
-                    if let Ok(path) = glyph.build() {
-                        window.paint_path(path, rgb(STOCK));
-                    }
+                    verdict(window, center, r, pass);
                 } else {
                     disc(r, c);
                     disc(r - 4., STOCK);
@@ -475,19 +550,19 @@ fn track(
 pub(super) fn headings() -> Div {
     row()
         .mx_8()
-        .px_4()
+        .pr_4()
         .h(px(32.))
         .flex_none()
         .bg(rgb(INK))
-        .child(div().w(relative(0.20)).child(label("AGENT", STOCK)))
-        .child(div().w(relative(0.47)).child(label("TASK", STOCK)))
-        .child(label("LATEST STEP", STOCK))
+        .child(div().w(relative(AGENT)).pl_3().child(label("AGENT", STOCK)))
+        .child(div().w(relative(TASK)).pl_5().child(label("TASK", STOCK)))
+        .child(label("LATEST STEP", STOCK).pl_4())
         .child(div().flex_1())
         .child(label("CLICK A STOP   ↓", STOCK))
 }
 
 pub(super) fn color(w: &Worker) -> u32 {
-    [BLUE, RED, TEAL, 0x844995][w.line_no % 4]
+    [BLUE, RED, TEAL, 0x77551e][w.line_no % 4]
 }
 pub(super) fn progress(stops: &[Step<'_>], data: &Snapshot, now: i64) -> (String, String) {
     let latest = stops.last().copied();
@@ -516,7 +591,6 @@ pub(super) fn lane(
     selected: Option<&detail::Key>,
 ) -> Div {
     let open = Drill::new(id, w, detail::Key::Latest);
-    let number = w.line_no;
     let color = color(w);
     let stops = steps(w, id, data);
     let latest = stops.last().copied();
@@ -543,16 +617,14 @@ pub(super) fn lane(
             .child(s)
     };
     col()
-        .px_4()
-        .pt_3()
-        .pb_2()
+        .pr_4()
+        .py_2()
         .gap_1()
         .flex_none()
         .border_b_1()
         .border_color(rgb(INK))
         .child(
             row()
-                .items_start()
                 .id(SharedString::from(format!("agent-{id}")))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(0xebe6d7)))
@@ -560,35 +632,15 @@ pub(super) fn lane(
                     v.drill = Some(open.clone());
                     cx.notify();
                 }))
+                .child(plate(w, who, selected.is_some()))
                 .child(
                     col()
-                        .w(relative(0.20))
-                        .pr_3()
+                        .w(relative(TASK))
+                        .px_5()
                         .gap_1()
                         .child(
-                            row()
-                                .gap_2()
-                                .child(
-                                    div().size(px(33.)).bg(rgb(color)).flex_none().child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, _, window, _| {
-                                                mark(window, bounds.center(), number, STOCK);
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                )
-                                .child(text(w.agent.clone()).font_weight(FontWeight::BOLD)),
+                            text(detail::task_row(w, id, data)).font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(label(who, MUTED)),
-                )
-                .child(
-                    col()
-                        .w(relative(0.47))
-                        .pr_6()
-                        .gap_1()
-                        .child(text(detail::task_row(w, id, data)))
                         .when(!w.declared && w.task != "No task declared", |s| {
                             s.child(label(format!("Session: {}", w.task), MUTED).text_size(px(12.)))
                         }),
@@ -598,6 +650,9 @@ pub(super) fn lane(
                         .flex_1()
                         .min_w_0()
                         .gap_1()
+                        .pl_4()
+                        .border_l_1()
+                        .border_color(rgb(RULE))
                         .child(text(step).text_color(rgb(accent)))
                         .child(label(status, MUTED).text_size(px(12.))),
                 )

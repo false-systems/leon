@@ -242,13 +242,6 @@ fn later_result<'a>(event: &Event, data: &'a Snapshot) -> Option<&'a Event> {
 fn signal(step: Option<Step<'_>>, line: usize, color: u32) -> impl IntoElement {
     let problem = step.is_some_and(Step::problem);
     let pass = step.is_some_and(Step::passed);
-    let ink = if problem {
-        0xd8371e
-    } else if pass {
-        0x007564
-    } else {
-        color
-    };
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -270,24 +263,11 @@ fn signal(step: Option<Step<'_>>, line: usize, color: u32) -> impl IntoElement {
                 .corner_radii(px(radius))
             };
             window.paint_quad(disc(39., STOCK));
-            window.paint_quad(disc(34., ink));
             if problem || pass {
-                let mut glyph = PathBuilder::stroke(px(7.));
-                if problem {
-                    glyph.move_to(p(43., 26.));
-                    glyph.line_to(p(69., 52.));
-                    glyph.move_to(p(69., 26.));
-                    glyph.line_to(p(43., 52.));
-                } else {
-                    glyph.move_to(p(38., 39.));
-                    glyph.line_to(p(51., 51.));
-                    glyph.line_to(p(74., 27.));
-                }
-                if let Ok(path) = glyph.build() {
-                    window.paint_path(path, rgb(STOCK));
-                }
+                route::verdict(window, p(56., 39.), 34., pass);
             } else {
-                route::mark(window, p(56., 39.), line, STOCK);
+                window.paint_quad(disc(34., color));
+                route::mark(window, p(56., 39.), line, STOCK, 1.35);
             }
         },
     )
@@ -633,18 +613,22 @@ pub(super) fn page(
                 Step::Tool(t, _) => format!("{time}  /  {}", t.tools.names()),
                 Step::Context(t) => format!("{time}  /  {}", t.repo),
             };
-            (Key::of(s), s.caption(), status, s.problem())
+            (Key::of(s), s.caption(), status, Some(s))
         })
         .chain([
             (
                 Key::Task,
                 if w.declared { "Task" } else { "Context" },
                 task_row(w, &d.id, data),
-                false,
+                None,
             ),
-            (Key::Start, "Opened", stamp(w.started), false),
+            (Key::Start, "Opened", stamp(w.started), None),
         ]);
-    for (i, (key, name, detail, problem)) in stops.enumerate() {
+    for (i, (key, name, detail, step)) in stops.enumerate() {
+        let problem = step.is_some_and(Step::problem);
+        let pass = step.is_some_and(Step::passed);
+        let start = key == Key::Start;
+        let number = w.line_no;
         let active = focus.key == key;
         let target = Drill { key, ..d.clone() };
         let fg = if active {
@@ -670,19 +654,51 @@ pub(super) fn page(
                 .child(
                     col()
                         .ml_4()
-                        .w(px(20.))
+                        .w(px(28.))
                         .h_full()
                         .items_center()
                         .child(div().w(px(5.)).flex_1().bg(rgb(color)))
                         .child(
-                            div()
-                                .size(px(19.))
-                                .rounded_full()
-                                .border_4()
-                                .border_color(rgb(if active { STOCK } else { color }))
-                                .bg(rgb(if active { color } else { STOCK })),
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    let center = bounds.center();
+                                    if problem || pass {
+                                        route::verdict(window, center, 12., pass);
+                                    } else if start {
+                                        route::mark(
+                                            window,
+                                            center,
+                                            number,
+                                            if active { STOCK } else { color },
+                                            1.,
+                                        );
+                                    } else {
+                                        let dot = |r: f32, c| {
+                                            fill(
+                                                Bounds::new(
+                                                    center - point(px(r), px(r)),
+                                                    size(px(r * 2.), px(r * 2.)),
+                                                ),
+                                                rgb(c),
+                                            )
+                                            .corner_radii(px(r))
+                                        };
+                                        window.paint_quad(dot(
+                                            10.,
+                                            if active { STOCK } else { color },
+                                        ));
+                                        window.paint_quad(dot(
+                                            6.,
+                                            if active { color } else { STOCK },
+                                        ));
+                                    }
+                                },
+                            )
+                            .size(px(24.))
+                            .flex_none(),
                         )
-                        .child(div().w(px(5.)).flex_1().bg(rgb(color))),
+                        .child(div().w(px(5.)).flex_1().when(!start, |s| s.bg(rgb(color)))),
                 )
                 .child(
                     col()
