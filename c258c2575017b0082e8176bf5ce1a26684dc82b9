@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "c258c2575017b0082e8176bf5ce1a26684dc82b9",
+  "head": "8cfc91de930a0e525212dcfdb65f8fea3f595bba",
+  "base": "f2e1ce0c30d89009fb58312b7530b304afacdbbd",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "tests/native_text.rs:32 The earlier coverage gap remains because the Linux startup test removes both display variables, leaving the new Wayland title bar, window controls and resizing untested."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798025234,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "045ed86f1c285dcc9cd45a5273658ada05eeb498"
+}
