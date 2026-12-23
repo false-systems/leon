@@ -1,0 +1,33 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "11d8feb26e5ab18b633155e8230b04f62c6e2ff3",
+  "head": "2bd36b71319d5ca154753c6f6dd9fdd66c179cbd",
+  "base": "449598260435e91f540cbe052190e87afd9400df",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/ui/live/detail.rs:229 `neighbors` uses route order, which always puts live tools last, so a check recorded after the latest process sample can appear as “Before” alongside “No later result linked to this session.”"
+    },
+    {
+      "level": "look",
+      "text": "src/ui/live/checks.rs:249 The tests use a hand-built report and never exercise `read`, leaving the actual Sykli command, exit status and JSON contract unverified."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797984294,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
