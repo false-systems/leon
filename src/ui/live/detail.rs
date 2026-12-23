@@ -227,23 +227,31 @@ fn signal(step: Option<Step<'_>>, line: usize, color: u32) -> impl IntoElement {
 // Show the neighboring observations, not a guessed exit status.
 fn neighbors(w: &Worker, sample: Sample, data: &Snapshot, d: &Drill) -> String {
     let stops = route::steps(w, &d.id, data);
-    let Some(i) = stops.iter().position(|&s| d.key.matches(s)) else {
-        return String::new();
-    };
-    let mut lines = vec![];
-    if let Some(s) = stops[..i].last() {
-        lines.push(format!(
-            "Before   /   {} · {}",
-            s.caption(),
-            stamp(s.time())
-        ));
+    // A live tool is displayed last, even when a newer event has arrived.
+    // Avoid claiming an order inside the same sampled second.
+    let mut before = None;
+    let mut during = None;
+    let mut after = None;
+    for s in stops.into_iter().filter(|&s| !d.key.matches(s)) {
+        if s.time() < sample.first {
+            if before.is_none_or(|old: Step<'_>| s.time() > old.time()) {
+                before = Some(s);
+            }
+        } else if s.time() <= sample.last {
+            if matches!(s, Step::Record(_)) {
+                during = Some(s);
+            }
+        } else if after.is_none_or(|old: Step<'_>| s.time() < old.time()) {
+            after = Some(s);
+        }
     }
-    if let Some(s) = stops.get(i + 1) {
-        lines.push(format!("Next   /   {} · {}", s.caption(), stamp(s.time())));
-    } else if sample.tools.action() == "Cargo active" || sample.tools.action() == "Sykli active" {
-        lines.push("No later result linked to this session.".into());
-    }
-    lines.join("\n")
+    [("Before", before), ("During", during), ("Next", after)]
+        .into_iter()
+        .filter_map(|(when, step)| {
+            step.map(|s| format!("{when}   /   {} · {}", s.caption(), stamp(s.time())))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // One ticket, one observation. Keep timestamps and the source visible alongside the claim.
@@ -607,6 +615,33 @@ mod tests {
             tree: "same".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_live_tool_is_drawn_last_but_neighbors_follow_sample_times() {
+        let mut b = session();
+        let worker = b.rows.get_mut("a").unwrap();
+        let sample = super::Sample {
+            first: 120,
+            last: 125,
+            tools: super::Tools(super::TOOLS.map(|t| t.0 == "cargo")),
+        };
+        worker.running = Some(sample.tools);
+        worker.samples.push(sample);
+        let data = Snapshot {
+            events: vec![
+                record(130, "passed"),
+                record(125, "partial"),
+                record(115, "failed"),
+            ],
+            ..Default::default()
+        };
+        let d = Drill::new("a", worker, Key::of(Step::Tool(sample, true)));
+        let text = super::neighbors(worker, sample, &data, &d);
+        assert!(text.contains("Next   /   Checks passed"), "{text}");
+        assert!(text.contains("Before   /   Checks failed"));
+        assert!(text.contains("During   /   Checks partial"));
+        assert!(!text.contains("No later result"));
     }
 
     #[test]

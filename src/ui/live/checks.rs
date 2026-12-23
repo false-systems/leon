@@ -226,6 +226,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed Sykli and a retained local run, see README"]
+    fn local_task_breakdown_matches_the_selected_run() {
+        let run = std::env::var("LEON_TEST_RUN").expect("set LEON_TEST_RUN to a local run ID");
+        let path = std::env::current_dir().unwrap();
+        let dir = crate::local::git_dir(&path).unwrap();
+        let mut events = vec![];
+        let mut gaps = vec![];
+        crate::raw::scan(&mut events, &mut gaps, "leon", &dir, false);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        let mut event = events
+            .into_iter()
+            .find(|e| e.kind == "check.finished" && e.run == run)
+            .expect("missing check event");
+        let rows = super::read(&path, &event)
+            .expect("the installed Sykli must return matching task results");
+        assert!(!rows.is_empty());
+        event.run = "0".repeat(64);
+        assert!(super::read(&path, &event).is_none());
+    }
+
+    #[test]
     fn unavailable_runs_are_retried_but_pending_and_loaded_runs_are_not() {
         let event = check();
         let now = Instant::now();

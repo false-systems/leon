@@ -196,6 +196,8 @@ Nothing is sent anywhere.
 ## Build and verify
 
 Run `sykli run` for formatting, Clippy, tests and a linked native build.
+To exercise the optional installed Sykli reader against a retained run
+in this clone, use `LEON_TEST_RUN=<run-id> cargo test --locked local_task_breakdown -- --ignored`.
 Use `cargo build --locked --release` for an optimized executable.
 The native typefaces in `fonts/` are Geist and Geist Mono from Google Fonts,
 licensed under the SIL Open Font License (both notices included).
