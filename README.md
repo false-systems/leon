@@ -63,8 +63,10 @@ only** section can show the latest check for the exact files of a scoped
 Git tip, including a check before commit. This is checkout context, not
 the result of a sampled process or proof of the agent's work.
 
-Only events with this
-session ID put checks, reviews and commit links on its line. A Git tip
+Only events with this session ID put checks, reviews and commit links on
+its line. Sykli can name a workspace session or a linked worktree's
+launch without claiming a parent. That puts the check on the agent's
+line but does not create a causal edge in History. A Git tip
 in a selected, explicitly scoped checkout can appear as **In scope**
 without attribution to the agent. A heartbeat isn't a step. Changing
 the task while Leon is watching resets its progress at the marker timestamp

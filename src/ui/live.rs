@@ -750,6 +750,45 @@ mod tests {
     }
 
     #[test]
+    fn parentless_checks_follow_the_launch_not_every_agent_on_the_same_work() {
+        let work = "wid.0123456789abcdef0123456789abcdef";
+        let mut raw = json!({
+            "id":"a".repeat(64),"source":"sykli","type":"check.finished",
+            "schema_id":"sdlc.check.finished","schema_version":"1",
+            "timestamp":"1970-01-01T00:02:00Z","severity":"info",
+            "correlation_keys":["101-2",work],
+            "data":{"commit":null,"dirty":true,"tree":"d".repeat(40),
+                "run":"e".repeat(64),"outcome":"passed"}
+        });
+        let parse = |v: &Value| Event::parse("demo", false, v).unwrap();
+        let check = parse(&raw);
+        assert_eq!(check.operation, "101-2");
+        assert!(check.parent.is_empty());
+        assert_eq!(check.work, work);
+        let worker = super::Worker::parse(&session("101-2", 2), "demo").unwrap();
+        let snapshot = Snapshot {
+            events: vec![check],
+            ..Default::default()
+        };
+        assert!(!snapshot.partial_links("demo", None));
+        assert_eq!(route::steps(&worker, "101-2", &snapshot).len(), 1);
+        assert!(route::steps(&worker, "101-3", &snapshot).is_empty());
+        for keys in [
+            json!([work]),
+            json!(["101-2", "101-3"]),
+            json!(["bad"]),
+            json!(["101-"]),
+            json!(["101-2-3"]),
+        ] {
+            raw["correlation_keys"] = keys;
+            assert!(parse(&raw).operation.is_empty());
+        }
+        raw["correlation_keys"] = json!(["101-2"]);
+        raw["causation_id"] = json!("work-101-3");
+        assert!(parse(&raw).operation.is_empty());
+    }
+
+    #[test]
     fn a_shared_goal_or_heartbeat_is_not_a_completed_session_step() {
         let event = Event {
             operation: "a".into(),

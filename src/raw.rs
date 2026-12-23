@@ -39,6 +39,17 @@ fn key(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| token(s))
 }
 
+// Once the optional work ID is removed, only one explicit Toimija session
+// can identify a parentless check. A shared goal alone never names an agent.
+fn session_key<'a>(keys: &[&'a str]) -> Option<&'a str> {
+    let [id] = keys else { return None };
+    let (time, pid) = id.split_once('-')?;
+    [time, pid]
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(*id)
+}
+
 impl Event {
     pub fn parse(repo: &str, machine: bool, v: &Value) -> Option<Self> {
         let kind = v["type"].as_str()?;
@@ -118,10 +129,8 @@ impl Event {
                         return None;
                     }
                 }
-                if let Some(op) = e
-                    .parent
-                    .strip_prefix("work-")
-                    .filter(|op| keys.contains(op))
+                if let Some(op) = session_key(&keys)
+                    && (e.parent.is_empty() || e.parent.strip_prefix("work-") == Some(op))
                 {
                     e.operation = op.into();
                 }
@@ -136,7 +145,7 @@ impl Event {
                 e.commit = hash("commit")?.into();
                 e.tree = hash("tree")?.into();
                 e.detail = format!("Base {}", hash("base")?);
-                if let [op] = keys.as_slice() {
+                if let Some(op) = session_key(&keys) {
                     e.operation = op.to_string();
                 }
                 choice("verdict", &["fine", "look", "blocking"])?
