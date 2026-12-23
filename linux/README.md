@@ -1,4 +1,7 @@
-# Leon on the Linux laptop
+# Optional Linux snapshot report
+
+For the **live desktop app**, follow [Linux setup](../README.md#linux-setup).
+Use this separate CLI only to take a saved report to another machine.
 
 Extract the source archive into a new folder. From the directory containing
 `linux/` and `src/`, build once with Rust 1.98 and Git installed:
@@ -22,6 +25,6 @@ The command uses local Git, Sykli and Ohjaa without fetching. Exit 0 means
 the report was written without warnings. Exit 4 writes a partial report
 and prints the warnings, including missing tools. Exit 1 means failure.
 
-Copy the JSON file privately to the Mac. In Leon choose **Express → Open
+Copy the JSON file privately to the other computer. In Leon choose **Express → Open
 Linux report…** and select it. Only a snapshot is displayed. Take any
 actions on the original laptop after checking current status there.

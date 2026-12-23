@@ -5,10 +5,17 @@ publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-# Without font-kit GPUI accepts fonts but draws no glyphs on macOS.
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 rusqlite = "0.37"
 serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Without font-kit GPUI accepts fonts but draws no glyphs on macOS.
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Build with --locked: GPUI's xattr 0.2 uses the Linux ENOATTR alias
+# removed in libc 0.2.190.
+gpui = { version = "=0.2.2", default-features = false, features = ["x11", "wayland"] }
 
 [profile.dev]
 debug = 0

@@ -30,17 +30,29 @@ fn run() -> Result<i32> {
             paths.push(PathBuf::from(arg));
         }
     }
-    let dir = store::private_dir()?;
+    #[cfg(target_os = "linux")]
+    if !check && gpui::guess_compositor() == "Headless" {
+        return Err(
+            "Open Leon in a Wayland or X11 desktop, or use leon --check without a display.".into(),
+        );
+    }
+    let (dir, settings) = store::private_dirs()?;
     let mut workspace: Option<PathBuf> = None;
     if paths.is_empty() {
+        // Settings are optional and read-only; only state needs a writable directory.
+        match std::fs::symlink_metadata(&settings) {
+            Ok(meta) if !meta.is_dir() => return Err("Expected Leon settings directory".into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
         if !check {
-            match std::fs::read(dir.join("workspace.json")) {
+            match std::fs::read(settings.join("workspace.json")) {
                 Ok(bytes) => workspace = Some(serde_json::from_slice(&bytes)?),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
             }
         }
-        let config = dir.join("checkouts.json");
+        let config = settings.join("checkouts.json");
         match std::fs::read(config) {
             Ok(bytes) => paths = serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -50,8 +62,8 @@ fn run() -> Result<i32> {
         }
     }
     let ohjaa = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or(
             PathBuf::from(std::env::var_os("HOME").ok_or("HOME unavailable")?).join(".config"),
         )

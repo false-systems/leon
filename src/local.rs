@@ -17,6 +17,8 @@ pub fn local(name: &str, path: &Path) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
+        // Equivalent to --no-lazy-fetch on Git versions that support it.
+        // Git 2.43 rejects the flag; deny every transport there as well.
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "");
     cmd

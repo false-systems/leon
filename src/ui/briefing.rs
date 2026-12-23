@@ -220,7 +220,7 @@ impl Leon {
                 ));
         };
         let linux = imported.is_some();
-        let source = imported.map_or("THIS MAC".to_owned(), |l| format!("LINUX  /  {}", l.host));
+        let source = imported.map_or(LOCAL.to_owned(), |l| format!("LINUX  /  {}", l.host));
         let history_warnings: &[String] = if linux { &[] } else { &self.warnings };
         let missing = !linux
             && self
@@ -279,7 +279,7 @@ impl Leon {
             )
             .child(button(
                 "update",
-                if linux { "THIS MAC" } else { "REFRESH" },
+                if linux { LOCAL } else { "REFRESH" },
                 false,
                 cx,
                 |s| s.brief.refresh(),
@@ -351,7 +351,7 @@ impl Leon {
         if linux {
             body = body.child(
                 label(
-                    "SAVED REPORT    /    TIMELINE AND KNOWLEDGE STAY ON THIS MAC",
+                    format!("SAVED REPORT    /    TIMELINE AND KNOWLEDGE STAY ON {LOCAL}"),
                     RUST,
                 )
                 .flex_none(),

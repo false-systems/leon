@@ -19,6 +19,21 @@ const OCHRE: u32 = 0xd4aa4e;
 const PATINA: u32 = 0x66766d;
 const RUST: u32 = 0x8b3b22;
 const SLEEVE: u32 = 0xf6f5f0;
+const DISPLAY_FACE: &str = if cfg!(target_os = "linux") {
+    "Geist"
+} else {
+    "Futura"
+};
+const LOCAL: &str = if cfg!(target_os = "linux") {
+    "THIS PC"
+} else {
+    "THIS MAC"
+};
+const SHORTCUT: &str = if cfg!(target_os = "linux") {
+    "Ctrl+"
+} else {
+    "⌘"
+};
 const APP_NAME: &str = "trans LEON express";
 
 fn row() -> Div {
@@ -333,15 +348,15 @@ impl<F> Leon<F> {
 impl Leon {
     fn key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
-        if k.modifiers.platform && k.key == "q" {
+        if k.modifiers.secondary() && k.key == "q" {
             cx.quit();
             return;
         }
-        if k.modifiers.platform && k.key == "c" {
+        if k.modifiers.secondary() && k.key == "c" {
             self.copy_current(cx);
             return;
         }
-        if k.modifiers.platform && k.key == "v" && self.searching {
+        if k.modifiers.secondary() && k.key == "v" && self.searching {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.append_search(text.trim());
                 cx.notify();
@@ -366,13 +381,13 @@ impl Leon {
         if matches!(self.tab, Tab::Live | Tab::Briefing)
             && !matches!(k.key.as_str(), "b" | "1" | "2" | "3" | "4")
         {
-            if k.modifiers.platform && k.key == "k" || k.key == "/" {
+            if k.modifiers.secondary() && k.key == "k" || k.key == "/" {
                 self.switch(Tab::All);
             } else {
                 return;
             }
         }
-        if k.modifiers.platform && k.key == "k" || !self.searching && k.key == "/" {
+        if k.modifiers.secondary() && k.key == "k" || !self.searching && k.key == "/" {
             self.searching = true;
         } else if k.key == "escape" {
             self.searching = false;
@@ -464,7 +479,7 @@ fn masthead() -> Div {
             .child(rules())
             .child(
                 div()
-                    .font_family("Futura")
+                    .font_family(DISPLAY_FACE)
                     .text_size(px(size))
                     .line_height(px(size + 6.))
                     .child(lettering),
@@ -508,7 +523,7 @@ impl Leon {
                 .child(
                     div()
                         .mr_3()
-                        .font_family("Futura")
+                        .font_family(DISPLAY_FACE)
                         .text_size(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(INK))
@@ -546,10 +561,13 @@ impl Leon {
         } else {
             head = head.child(label("●  LOCAL", MUTED));
         }
-        head.child(div().ml_3())
-            .child(button("search", "⌘ K   FIND", self.searching, cx, |s| {
-                s.searching = !s.searching
-            }))
+        head.child(div().ml_3()).child(button(
+            "search",
+            format!("{SHORTCUT}K   FIND"),
+            self.searching,
+            cx,
+            |s| s.searching = !s.searching,
+        ))
     }
 
     fn list(&self, cx: &mut Context<Self>) -> Div {
@@ -670,7 +688,7 @@ impl Leon {
                 .border_color(rgb(RULE))
                 .child(label("03  /  THE RECORD", MUTED).flex_1())
                 .when(self.selected.is_some(), |r| {
-                    r.child(copy_button("COPY ⌘C", self.copied, cx))
+                    r.child(copy_button("COPY", self.copied, cx))
                 }),
         );
         let Some(i) = self.selected else { return panel };
@@ -897,7 +915,7 @@ impl Leon {
         }
         area.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
             let delta = e.delta.pixel_delta(px(22.));
-            if e.modifiers.platform {
+            if e.modifiers.secondary() {
                 s.zoom((f32::from(delta.y) * 0.01).exp())
             } else {
                 s.pan += delta;
@@ -1070,6 +1088,8 @@ pub fn open(
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.open_window(
             WindowOptions {
+                #[cfg(target_os = "linux")]
+                app_id: Some("leon".into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1120.), px(600.))),
                 titlebar: Some(TitlebarOptions {
@@ -1079,6 +1099,10 @@ pub fn open(
                 ..Default::default()
             },
             move |window, cx| {
+                // GPUI's app-level activation is a no-op on Linux. Without
+                // window activation, X11 can wait for input to paint a frame.
+                #[cfg(target_os = "linux")]
+                window.activate_window();
                 cx.new(move |cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
@@ -1190,6 +1214,7 @@ pub fn open(
             },
         )
         .expect("open Leon window");
+        #[cfg(target_os = "macos")]
         cx.activate(true);
     });
 }

@@ -92,6 +92,12 @@ pub(super) fn copy_button(
         .px_2()
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0xe4ddca)))
-        .child(label(feedback.map_or(caption, |(_, msg)| msg), RUST))
+        .child(label(
+            feedback.map_or_else(
+                || format!("{caption} {SHORTCUT}C"),
+                |(_, msg)| msg.to_owned(),
+            ),
+            RUST,
+        ))
         .on_click(cx.listener(|v, _, _, cx| v.copy_current(cx)))
 }
