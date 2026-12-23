@@ -1,0 +1,33 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "f67955c8cf83652e726aaf76478639a1ffe7fefe",
+  "head": "fbf15cc874a4a0827442e606536373db423a58a5",
+  "base": "79c4ec4aa9d8c0d408577ea5d8bafa70d441ddf9",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/raw.rs:132 The new session format restriction also drops previously accepted parented checks with additional correlation keys or nonnumeric session IDs, which can break existing History links even when the parent explicitly identifies the session."
+    },
+    {
+      "level": "look",
+      "text": "src/raw.rs:148 Applying the numeric session restriction to review verdicts changes existing attribution behavior outside the parentless check fix without a regression test."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1797985054,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
