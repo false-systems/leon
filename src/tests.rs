@@ -41,6 +41,30 @@ pub(crate) fn chain() -> Vec<Event> {
 }
 
 #[test]
+fn an_explicit_parent_identifies_an_opaque_key_among_other_correlations() {
+    let mut launch = event(
+        "work-op",
+        "toimija",
+        "work.started",
+        json!({"session":"op"}),
+    );
+    launch["correlation_keys"] = json!(["op"]);
+    let mut check = event(
+        &"a".repeat(64),
+        "sykli",
+        "check.finished",
+        json!({"tree":"b".repeat(40),"run":null,"commit":null,"dirty":true,"outcome":"failed"}),
+    );
+    check["causation_id"] = json!("work-op");
+    check["correlation_keys"] = json!(["extra", "op"]);
+    let events = [launch, check].map(|v| Event::parse("demo", false, &v).unwrap());
+    assert_eq!(
+        link(&events[0], &events[1], &events, true),
+        Some(Link::Child)
+    );
+}
+
+#[test]
 fn shared_work_reaches_another_checkout_without_becoming_a_parent() {
     let id = "wid.0123456789abcdef0123456789abcdef";
     let mut launch = event(

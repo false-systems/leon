@@ -129,9 +129,14 @@ impl Event {
                         return None;
                     }
                 }
-                if let Some(op) = session_key(&keys)
-                    && (e.parent.is_empty() || e.parent.strip_prefix("work-") == Some(op))
-                {
+                let operation = if e.parent.is_empty() {
+                    session_key(&keys)
+                } else {
+                    e.parent
+                        .strip_prefix("work-")
+                        .filter(|op| keys.contains(op))
+                };
+                if let Some(op) = operation {
                     e.operation = op.into();
                 }
                 choice(
@@ -145,7 +150,7 @@ impl Event {
                 e.commit = hash("commit")?.into();
                 e.tree = hash("tree")?.into();
                 e.detail = format!("Base {}", hash("base")?);
-                if let Some(op) = session_key(&keys) {
+                if let [op] = keys.as_slice() {
                     e.operation = op.to_string();
                 }
                 choice("verdict", &["fine", "look", "blocking"])?
