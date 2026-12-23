@@ -306,6 +306,31 @@ mod tests {
 
     #[test]
     fn status_belongs_to_the_linked_checkout_not_the_main_branch() {
+        // Exercise the real polling code without inheriting e.g. global LFS
+        // filters or a hook's index. Never change the parallel tests' env.
+        if std::env::var_os("GIT_CONFIG_GLOBAL").as_deref()
+            != Some(std::ffi::OsStr::new("/dev/null"))
+            || std::env::var_os("GIT_CONFIG_NOSYSTEM").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            let name =
+                "ui::live::git::tests::status_belongs_to_the_linked_checkout_not_the_main_branch";
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("TMPDIR", std::env::temp_dir())
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["--exact", name])
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && report.contains("1 passed"),
+                "{report}\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
         let dir = std::env::temp_dir().join(format!(
             "leon-status-{}-{}",
             std::process::id(),
