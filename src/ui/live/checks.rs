@@ -73,6 +73,12 @@ pub(in crate::ui) struct Checks {
 }
 
 impl Checks {
+    pub(super) fn for_event(&self, event: &Event) -> Option<&Outcomes> {
+        self.rows
+            .as_ref()
+            .filter(|_| self.event.as_ref() == Some(event))
+    }
+
     fn reuse(&self, event: &Event, now: Instant) -> bool {
         self.event.as_ref() == Some(event)
             && (self.loading || self.rows.is_some() || self.retry_at.is_some_and(|at| now < at))

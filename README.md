@@ -28,7 +28,7 @@ task, latest step. It polls `toimija sessions --json` in the selected
 checkouts and `--outside-repos` for workspace sessions every five seconds.
 It can't see unwrapped agents. An open session can be idle.
 Use `toimija intent "Fix the failing login test"` inside a session to update
-its task. Without intent Leon falls back to the role, name or branch.
+its task. A role, name or branch can identify the session, not the goal.
 
 Read the line from **Start** through the declared task to the latest step.
 It shows up to four recent observations in order, not required stages or
@@ -48,6 +48,17 @@ available. **Now** returns to the route.
 
 Use ← / → to change agents, ↑ / ↓ to select stops, and Enter to follow
 the latest step. Esc or **All agents** returns to the overview.
+
+**Task** shows the agent’s declared intent and the most recent linked
+results by checkout and type. Without an intent, **Context** can show
+a shared goal or a linked commit subject, never a guess from a folder.
+**Opened** keeps the location and declared scope.
+
+Use **Copy board** for a plain-text summary of the agents or **Copy details**
+for the selected stop, including available task outcomes for a linked check.
+In History, copy the selected record or click any field in **The Record**
+to copy its full value without the display line breaks. Only an explicit
+copy puts text (including any local titles shown) on the system clipboard.
 
 Leon samples development tools by process name and parent ID, never by
 command arguments. If Cargo and Clippy are both visible, the stop says
@@ -173,7 +184,8 @@ Ohjaa in `~/.cargo/bin` or on PATH for the current view.
 
 | Action | Control |
 |---|---|
-| Search a repository, ID, agent or status | ⌘K or /, then type; Esc clears |
+| Copy the board, open stop or selected record | ⌘C |
+| Search a repository, ID, agent or status | ⌘K or /, then type or paste with ⌘V; Esc clears |
 | Express / switch views | B / 1–4 |
 | Select an event | ↑ / ↓ |
 | Stop at the selection and step through timestamps | ← / →; LIVE returns to now |

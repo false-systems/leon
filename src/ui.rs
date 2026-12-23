@@ -1,4 +1,6 @@
 mod briefing;
+mod clipboard;
+use clipboard::copy_button;
 mod live;
 mod reading;
 use crate::context::{Library, Report, Subjects};
@@ -72,6 +74,7 @@ impl Tab {
 struct Leon<F = FocusHandle> {
     board: Option<live::Board>,
     drill: Option<live::Drill>,
+    copied: Option<(Instant, &'static str)>,
     checks: live::Checks,
     brief: briefing::State,
     library: Library,
@@ -275,8 +278,9 @@ impl<F> Leon<F> {
         }
         if let Some(i) = keep.filter(|i| self.visible().contains(i)) {
             self.selected = Some(i);
-        } else {
-            self.reset_filter();
+        } else if self.selected.is_some() {
+            // A background poll must never retarget Copy to a different record.
+            self.select(None);
         }
     }
     fn step(&mut self, delta: isize) {
@@ -284,11 +288,8 @@ impl<F> Leon<F> {
         if visible.is_empty() {
             return;
         }
-        let pos = visible
-            .iter()
-            .position(|i| Some(*i) == self.selected)
-            .unwrap_or(0);
-        let next = pos.saturating_add_signed(delta).min(visible.len() - 1);
+        let pos = visible.iter().position(|i| Some(*i) == self.selected);
+        let next = pos.map_or(0, |p| p.saturating_add_signed(delta).min(visible.len() - 1));
         self.select(Some(visible[next]));
         self.scroll.scroll_to_item(next);
     }
@@ -333,6 +334,17 @@ impl Leon {
             cx.quit();
             return;
         }
+        if k.modifiers.platform && k.key == "c" {
+            self.copy_current(cx);
+            return;
+        }
+        if k.modifiers.platform && k.key == "v" && self.searching {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.append_search(text.trim());
+                cx.notify();
+            }
+            return;
+        }
         if self.tab == Tab::Live && self.route_key(&k.key) {
             cx.notify();
             return;
@@ -374,11 +386,8 @@ impl Leon {
                     self.reset_filter();
                 }
                 _ if !k.modifiers.platform && !k.modifiers.control => {
-                    if let Some(c) = &k.key_char
-                        && self.query.len() < 128
-                    {
-                        self.query.push_str(&c.to_lowercase());
-                        self.reset_filter();
+                    if let Some(c) = &k.key_char {
+                        self.append_search(c);
                     }
                 }
                 _ => (),
@@ -656,7 +665,10 @@ impl Leon {
                 .flex_none()
                 .border_b_1()
                 .border_color(rgb(RULE))
-                .child(label("03  /  THE RECORD", MUTED)),
+                .child(label("03  /  THE RECORD", MUTED).flex_1())
+                .when(self.selected.is_some(), |r| {
+                    r.child(copy_button("COPY ⌘C", self.copied, cx))
+                }),
         );
         let Some(i) = self.selected else { return panel };
         let e = &self.data.events[i];
@@ -679,24 +691,23 @@ impl Leon {
                 e.at.format("%Y-%m-%d  %H:%M:%S UTC").to_string(),
                 MUTED,
             ));
-        for (name, value) in [
-            ("CHECKOUT", &e.repo),
-            ("SOURCE", &e.source),
-            ("DETAIL", &e.detail),
-            ("AGENT", &e.agent),
-            ("WORK ID", &e.work),
-            ("OPERATION", &e.operation),
-            ("SESSION", &e.session),
-            ("COMMIT", &e.commit),
-            ("TREE", &e.tree),
-            ("RUN", &e.run),
-            ("EVENT ID", &e.id),
-            ("PARENT ID", &e.parent),
-        ] {
+        for (name, value) in clipboard::fields(e) {
             if value.is_empty() {
                 continue;
             }
-            let mut field = col().gap_1().child(label(name, MUTED));
+            let full = value.clone();
+            let mut field = col()
+                .id(name)
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xe4ddca)))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label(name, MUTED))
+                        .child(label("COPY", RUST)),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| v.write_copy(full.clone(), cx)));
             let chars: Vec<_> = value.chars().collect();
             for chunk in chars.chunks(31) {
                 field = field.child(label(chunk.iter().collect::<String>(), INK));
@@ -739,6 +750,9 @@ impl Leon {
             );
         }
         let Some(i) = self.selected else {
+            if !self.visible().is_empty() {
+                return area.child(div().p_6().child("Select a record to see its details."));
+            }
             let message = match self.tab {
                 Tab::Work => "No events with recorded work IDs.",
                 Tab::Knowledge | Tab::Library => {
@@ -1063,6 +1077,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     let view = Leon {
                         board: None,
                         drill: None,
+                        copied: None,
                         checks: Default::default(),
                         brief: Default::default(),
                         library: Library {
@@ -1175,6 +1190,7 @@ mod tests {
         Leon {
             board: None,
             drill: None,
+            copied: None,
             checks: Default::default(),
             brief: Default::default(),
             library: Default::default(),
@@ -1197,6 +1213,20 @@ mod tests {
             focus: (),
             scroll: ScrollHandle::new(),
         }
+    }
+
+    #[test]
+    fn copying_a_record_preserves_ids_for_find() {
+        let mut v = view();
+        let id = "Ab12".repeat(16);
+        v.data.events[1].parent = id.clone();
+        assert!(v.copy_text().unwrap().contains(&format!("PARENT ID: {id}")));
+        v.append_search(format!(" {id}\n").trim());
+        assert_eq!(v.visible(), vec![1]);
+        v.append_search(&"É".repeat(200));
+        assert_eq!(v.query.chars().count(), 128);
+        v.tab = Tab::Briefing;
+        assert!(v.copy_text().is_none());
     }
 
     #[test]
@@ -1274,6 +1304,18 @@ mod tests {
         assert!(v.warnings.is_empty());
         v.history(false);
         assert_eq!(v.warnings.len(), 1);
+    }
+
+    #[test]
+    fn refresh_never_copies_a_replacement_for_an_evicted_event() {
+        let mut v = view();
+        let mut changed = v.data.clone();
+        changed.events.remove(1);
+        v.refresh(changed.clone());
+        v.refresh(changed);
+        assert!(v.copy_text().is_none());
+        v.step(1);
+        assert_eq!(v.selected, Some(0));
     }
 
     #[test]

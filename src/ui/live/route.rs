@@ -193,7 +193,11 @@ fn poster() -> impl IntoElement {
     .size_full()
 }
 
-pub(super) fn header(cx: &mut Context<Leon>, open: bool) -> Div {
+pub(super) fn header(
+    cx: &mut Context<Leon>,
+    open: bool,
+    feedback: Option<(Instant, &'static str)>,
+) -> Div {
     row()
         .mx_8()
         .h(px(136.))
@@ -214,6 +218,15 @@ pub(super) fn header(cx: &mut Context<Leon>, open: bool) -> Div {
                     row()
                         .justify_between()
                         .child(label("NOW  /  THIS MAC", MUTED))
+                        .child(copy_button(
+                            if open {
+                                "COPY DETAILS ⌘C"
+                            } else {
+                                "COPY BOARD ⌘C"
+                            },
+                            feedback,
+                            cx,
+                        ))
                         .child(button(
                             "history",
                             if open {
@@ -474,18 +487,7 @@ pub(super) fn headings() -> Div {
 pub(super) fn color(w: &Worker) -> u32 {
     [BLUE, RED, TEAL, 0x844995][w.line_no % 4]
 }
-pub(super) fn lane(
-    w: &Worker,
-    id: &str,
-    data: &Snapshot,
-    now: i64,
-    cx: &mut Context<Leon>,
-    selected: Option<&detail::Key>,
-) -> Div {
-    let open = Drill::new(id, w, detail::Key::Latest);
-    let number = w.line_no;
-    let color = color(w);
-    let stops = steps(w, id, data);
+pub(super) fn progress(stops: &[Step<'_>], data: &Snapshot, now: i64) -> (String, String) {
     let latest = stops.last().copied();
     let (step, mut status) = latest
         .map(|s| s.detail(data, now))
@@ -500,6 +502,23 @@ pub(super) fn lane(
             ago(now.saturating_sub(e.at.timestamp()))
         ));
     }
+    (step, status)
+}
+
+pub(super) fn lane(
+    w: &Worker,
+    id: &str,
+    data: &Snapshot,
+    now: i64,
+    cx: &mut Context<Leon>,
+    selected: Option<&detail::Key>,
+) -> Div {
+    let open = Drill::new(id, w, detail::Key::Latest);
+    let number = w.line_no;
+    let color = color(w);
+    let stops = steps(w, id, data);
+    let latest = stops.last().copied();
+    let (step, status) = progress(&stops, data, now);
     let age = ago(now.saturating_sub(w.started));
     let who = if w.state == "Open" {
         format!("Opened {age}")
@@ -567,8 +586,10 @@ pub(super) fn lane(
                         .w(relative(0.47))
                         .pr_6()
                         .gap_1()
-                        .child(text(w.task.clone()))
-                        .child(label(w.place.clone(), MUTED).text_size(px(12.))),
+                        .child(text(detail::task_row(w, &stops, data)))
+                        .when(!w.declared && w.task != "No task declared", |s| {
+                            s.child(label(format!("Session: {}", w.task), MUTED).text_size(px(12.)))
+                        }),
                 )
                 .child(
                     col()

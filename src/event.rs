@@ -106,6 +106,7 @@ impl Event {
             &self.tree,
             &self.run,
             &self.id,
+            &self.parent,
             &self.detail,
         ]
         .iter()

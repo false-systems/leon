@@ -483,10 +483,11 @@ impl Board {
 
 impl Leon {
     pub(super) fn live(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut page = col()
-            .size_full()
-            .bg(rgb(route::STOCK))
-            .child(route::header(cx, self.drill.is_some()));
+        let mut page = col().size_full().bg(rgb(route::STOCK)).child(route::header(
+            cx,
+            self.drill.is_some(),
+            self.copied,
+        ));
         let Some(board) = &self.board else {
             return page.child(div().mx_8().child(title("Reading open sessions…")));
         };
