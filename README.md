@@ -42,7 +42,8 @@ its Git status. Leon doesn't search the folder for other repos.
 
 Extra repos contribute Git context and events carrying the matching
 session ID. These records are live only: no SQLite history, **Open record**,
-task breakdown command, briefing or `--check` coverage. Closing the session
+checkout-wide verdict, task breakdown command, briefing or `--check` coverage.
+If a followed repo disappears, its status is partial. Closing the session
 removes its extra sources on the next poll. The normal checkout list is
 unchanged. Remove `workspace.json` and restart to turn this off.
 

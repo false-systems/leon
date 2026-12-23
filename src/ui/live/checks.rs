@@ -135,7 +135,7 @@ impl Checks {
             .border_t_1()
             .border_color(rgb(INK));
         let event = match picked? {
-            Step::Record(e) if e.kind == "check.finished" => e,
+            Step::Record(e) if e.kind == "check.finished" && data.repos.contains(&e.repo) => e,
             Step::Context(_) | Step::Tool(..) => {
                 let tip = w.nearby.as_ref().filter(|t| t.at >= w.task_since)?;
                 panel = panel.child(label(
@@ -150,7 +150,13 @@ impl Checks {
                     panel = panel.child(title(tip.subject.clone()));
                 }
                 let Some(e) = checkout_check(tip, data) else {
-                    return Some(panel.child(title("No unique check result for these files.")));
+                    return Some(panel.child(title(if !data.repos.contains(&tip.repo) {
+                        "Live only · no checkout-wide check history."
+                    } else if data.incomplete.contains(&tip.repo) {
+                        "Check history is incomplete."
+                    } else {
+                        "No unique check result for these files."
+                    })));
                 };
                 panel = panel.child(title(format!(
                     "{} on this file snapshot · {}",
@@ -203,6 +209,11 @@ impl Checks {
 }
 
 fn checkout_check<'a>(tip: &Tip, data: &'a Snapshot) -> Option<&'a Event> {
+    // Only the pinned stores have checkout-wide coverage. The live overlay
+    // deliberately excludes other sessions, including possible newer failures.
+    if !data.repos.contains(&tip.repo) || data.incomplete.contains(&tip.repo) {
+        return None;
+    }
     let mut matches = data.events.iter().filter(|e| {
         e.kind == "check.finished"
             && e.repo == tip.repo
@@ -307,6 +318,7 @@ mod tests {
             subject: "title".into(),
         };
         let mut data = Snapshot {
+            repos: vec!["demo".into()],
             events: vec![
                 Event {
                     repo: "other".into(),
@@ -322,6 +334,14 @@ mod tests {
         assert!(checkout_check(&tip, &data).is_none());
         data.events.push(check());
         assert_eq!(checkout_check(&tip, &data), Some(&check()));
+        // A live-only repo has just this agent's checks. A later result
+        // from another session on the same files may have been filtered out.
+        let mut live = data.clone();
+        live.repos.clear();
+        assert!(checkout_check(&tip, &live).is_none());
+        let mut partial = data.clone();
+        partial.incomplete.insert(tip.repo.clone());
+        assert!(checkout_check(&tip, &partial).is_none());
         data.events.push(Event {
             run: "second".into(),
             ..check()

@@ -18,13 +18,14 @@ pub(super) struct Board {
     rows: BTreeMap<String, Worker>,
     gaps: BTreeSet<String>,
     // Missing during an incomplete scan is not evidence that a session ended.
-    // Keep only the task boundary; these sessions are never rendered.
+    // Keep the task boundary and expected repo paths; never render these sessions.
     missing: BTreeMap<String, Boundary>,
     partial_scans: BTreeSet<String>,
 }
 
 #[derive(Clone)]
 struct Boundary {
+    followed: BTreeSet<PathBuf>,
     source: String,
     started: i64,
     task_since: i64,
@@ -99,6 +100,7 @@ struct Worker {
     git: Vec<git::Checkout>,
     git_partial: bool,
     roots: BTreeSet<PathBuf>,
+    followed: BTreeSet<PathBuf>,
     scope: Vec<String>,
     nearby: Option<Tip>,
 }
@@ -195,6 +197,7 @@ impl Worker {
             marker_at: v["last_seen_at"].as_i64(),
             declared: v["intent"].as_str().is_some_and(|s| !s.trim().is_empty()),
             roots,
+            followed: BTreeSet::new(),
             checkout: v["worktree"]
                 .as_str()
                 .map(PathBuf::from)
@@ -235,6 +238,7 @@ impl Board {
                     self.missing.insert(
                         id.clone(),
                         Boundary {
+                            followed: w.followed.clone(),
                             source: w.source.clone(),
                             started: w.started,
                             task_since: w.task_since,
@@ -264,6 +268,7 @@ impl Board {
                 .filter(|old| old.started == worker.started)
             {
                 worker.line_no = old.line_no;
+                worker.check_missing(&old.followed, &mut self.gaps);
                 if old.task != worker.task || old.declared != worker.declared {
                     worker.task_since = worker.change_time(old.task_since, now);
                 } else {
@@ -284,6 +289,7 @@ impl Board {
                     .and_then(|b| b.missing.get(id))
                     .filter(|old| old.started == worker.started)
                 {
+                    worker.check_missing(&old.followed, &mut self.gaps);
                     worker.task_since =
                         if old.task == worker.task && old.declared == worker.declared {
                             old.task_since

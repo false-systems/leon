@@ -3,6 +3,23 @@ use super::*;
 use std::{fs, io};
 
 impl Worker {
+    // Remember only previously confirmed paths, never old events or status.
+    pub(super) fn check_missing(
+        &mut self,
+        previous: &BTreeSet<PathBuf>,
+        gaps: &mut BTreeSet<String>,
+    ) {
+        for path in previous {
+            if self.follows(path) && self.followed.insert(path.clone()) {
+                self.git_partial = true;
+                gaps.insert(format!(
+                    "{}: workspace checkout unavailable",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+        }
+    }
+
     pub(super) fn follows(&self, repo: &Path) -> bool {
         self.state == "Open"
             && self.source == "Workspace"
@@ -91,6 +108,9 @@ impl Board {
                 self.git_gap(&path, &repo, "checkout activity incomplete");
             }
             self.extra.scan(&repo, &dot, false);
+            for w in self.rows.values_mut().filter(|w| w.follows(&path)) {
+                w.followed.insert(path.clone());
+            }
             extra_paths.push((repo, path));
         }
         self.gaps.extend(self.extra.gaps.iter().cloned());
@@ -208,6 +228,23 @@ mod tests {
         assert!(first.rows["101-2"].git.is_empty() && first.rows["101-3"].git.is_empty());
         assert_eq!(first.extra.events.len(), 1);
         assert_eq!(first.extra.events[0].operation, "101-1");
+        fs::rename(&demo, root.join("moved")).unwrap();
+        let mut lost = a.clone();
+        lost["scope"] = json!(["demo", "pinned"]);
+        let mut second = poll(json!([lost]));
+        second.observe(Some(&first), 121);
+        assert!(second.rows["101-1"].git_partial);
+        assert!(second.extra.events.is_empty());
+        let mut third = poll(json!([lost]));
+        let mut missed = Board::default();
+        missed.ingest("Workspace", &json!({"sessions":[]}), true);
+        missed.observe(Some(&second), 122);
+        third.observe(Some(&missed), 122);
+        assert!(third.rows["101-1"].git_partial);
+        lost["scope"] = json!(["pinned"]);
+        let mut cleared = poll(json!([lost]));
+        cleared.observe(Some(&third), 123);
+        assert!(!cleared.rows["101-1"].git_partial);
         let mut view = crate::ui::tests::view();
         view.switch(crate::ui::Tab::Live);
         view.data = crate::store::Snapshot::default();
