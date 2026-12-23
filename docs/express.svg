@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="510" viewBox="0 0 1440 510" role="img" aria-labelledby="title description">
+  <title id="title">trans LEON express</title>
+  <desc id="description">False Systems, Berlin and Helsinki. A black express train cuts across a red sun and folded blue mountains. Three rails run out of the picture.</desc>
+  <rect width="1440" height="510" fill="#f1ebdc"/>
+  <g fill="#171715">
+    <circle cx="54" cy="40" r="10" fill="#bf4125"/>
+    <g font-family="ui-monospace, Menlo, monospace" font-size="21" letter-spacing="2">
+      <text x="84" y="47">FALSE SYSTEMS / COMPUTING AS CRAFT</text>
+      <text x="1396" y="47" text-anchor="end">BERLIN — HELSINKI / 01</text>
+    </g>
+    <path d="M44 70H1396" stroke="#171715" stroke-width="2"/>
+
+    <!-- A station sign, drawn at the same weight as the rails. -->
+    <g font-family="Futura, 'Arial Black', 'Helvetica Neue', sans-serif" font-size="76" font-weight="900" letter-spacing="-4">
+      <text x="43" y="158">trans</text>
+      <text x="635" y="422" text-anchor="end">express</text>
+    </g>
+    <path d="M48 183H92V305H156V345H48Z"/>
+    <path d="M169 183H281V220H213V245H272V281H213V308H281V345H169Z"/>
+    <circle cx="380" cy="264" r="85"/>
+    <circle cx="380" cy="264" r="42" fill="#f1ebdc"/>
+    <path d="M480 345V183H522L590 272V183H633V345H593L523 254V345Z"/>
+    <path d="M48 387H300M48 401H300M48 415H300" stroke="#171715" stroke-width="7"/>
+
+    <!-- The line through the mountains. -->
+    <circle cx="1176" cy="230" r="126" fill="#bf4125"/>
+    <path d="M1050 345H1302V357H1050Z" fill="#f1ebdc"/>
+    <path d="M1100 153H1310M1076 170H1310M1052 187H1310" stroke="#f1ebdc" stroke-width="5"/>
+    <path d="M1284 153H1440M1294 170H1440M1302 187H1440" stroke="#171715" stroke-width="5"/>
+    <path d="M651 345L867 126L1083 345Z" fill="#204c96"/>
+    <path d="M867 126L1083 345H952Z" fill="#10327c"/>
+    <path d="M813 345L1001 200L1189 345Z" fill="#d4aa4e"/>
+    <path d="M1001 200L1189 345H1058Z" fill="#c75b36"/>
+
+    <!-- Cab, windows and a single oxide stripe. -->
+    <path d="M923 345L946 320L1117 244H1440V345Z"/>
+    <path d="M1013 301L1119 255H1182L1142 301Z" fill="#f1ebdc"/>
+    <path d="M1189 283H1440" stroke="#f1ebdc" stroke-width="31" stroke-dasharray="31 15"/>
+    <path d="M939 328L953 316H1440V328Z" fill="#bf4125"/>
+    <path d="M652 353H1440M652 372H1440M652 391H1440" stroke="#171715" stroke-width="9"/>
+    <path d="M279 510L958 347H1129L814 510Z" fill="#f1ebdc"/>
+    <path d="M313 510L966 347H1006L461 510Z"/>
+    <path d="M483 510L1019 347H1059L631 510Z" fill="#bf4125"/>
+    <path d="M653 510L1072 347H1112L801 510Z"/>
+    <path d="M1344 455H1396M1370 429V481" stroke="#171715" stroke-width="3"/>
+  </g>
+</svg>
