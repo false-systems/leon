@@ -940,8 +940,70 @@ impl Leon {
     }
 }
 
+// Some Wayland compositors (including GNOME) draw no title bar at all.
+// Let the compositor handle moving and resizing, including on tiled desktops.
+const BAR_HEIGHT: f32 = 30.;
+fn window_bar(window: &Window) -> Div {
+    let controls = window.window_controls();
+    let control = |name: &'static str| {
+        row()
+            .id(name)
+            .h_full()
+            .px_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RUST)))
+            .child(label(name, PAPER))
+    };
+    row()
+        .h(px(BAR_HEIGHT))
+        .flex_none()
+        .bg(rgb(INK))
+        .child(
+            row()
+                .h_full()
+                .flex_1()
+                .px_4()
+                .gap_2()
+                .child(div().size(px(9.)).rounded_full().bg(rgb(OXIDE)))
+                .child(label(APP_NAME, PAPER))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                .on_mouse_down(MouseButton::Right, |e, window, _| {
+                    window.show_window_menu(e.position)
+                }),
+        )
+        .when(controls.minimize, |bar| {
+            bar.child(control("MINIMIZE").on_click(|_, w, _| w.minimize_window()))
+        })
+        .when(controls.maximize, |bar| {
+            bar.child(
+                control(if window.is_maximized() {
+                    "RESTORE"
+                } else {
+                    "MAXIMIZE"
+                })
+                .on_click(|_, w, _| w.zoom_window()),
+            )
+        })
+        .child(control("CLOSE").on_click(|_, w, _| w.remove_window()))
+        .when(!window.is_maximized(), |bar| {
+            bar.child(
+                row()
+                    .h_full()
+                    .px_2()
+                    .cursor(CursorStyle::ResizeUpRightDownLeft)
+                    .child(label("↗", OCHRE))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_resize(ResizeEdge::TopRight)
+                    }),
+            )
+        })
+}
+
 impl Render for Leon {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let client_bar = cfg!(target_os = "linux")
+            && !window.is_fullscreen()
+            && matches!(window.window_decorations(), Decorations::Client { .. });
         let page = col()
             .size_full()
             .track_focus(&self.focus)
@@ -953,7 +1015,8 @@ impl Render for Leon {
             }))
             .font_family("Geist")
             .text_color(rgb(INK))
-            .text_size(px(13.));
+            .text_size(px(13.))
+            .when(client_bar, |page| page.child(window_bar(window)));
         if self.tab == Tab::Live {
             return page.child(self.live(cx));
         }
@@ -966,7 +1029,7 @@ impl Render for Leon {
         }
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width) - 558.;
-        let height = f32::from(viewport.height) - 202.;
+        let height = f32::from(viewport.height) - 202. - if client_bar { BAR_HEIGHT } else { 0. };
         let mut filter = row()
             .id("repos")
             .overflow_x_scroll()
@@ -1090,6 +1153,9 @@ pub fn open(
             WindowOptions {
                 #[cfg(target_os = "linux")]
                 app_id: Some("leon".into()),
+                #[cfg(target_os = "linux")]
+                window_decorations: (gpui::guess_compositor() == "Wayland")
+                    .then_some(WindowDecorations::Client),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1120.), px(600.))),
                 titlebar: Some(TitlebarOptions {
