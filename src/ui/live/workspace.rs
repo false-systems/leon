@@ -10,7 +10,10 @@ impl Worker {
         gaps: &mut BTreeSet<String>,
     ) {
         for path in previous {
-            if self.follows(path) && self.followed.insert(path.clone()) {
+            if self.state == "Unconfirmed" && self.names(path) {
+                self.followed.insert(path.clone());
+                self.git_partial = true;
+            } else if self.follows(path) && self.followed.insert(path.clone()) {
                 self.git_partial = true;
                 gaps.insert(format!(
                     "{}: workspace checkout unavailable",
@@ -21,8 +24,11 @@ impl Worker {
     }
 
     pub(super) fn follows(&self, repo: &Path) -> bool {
-        self.state == "Open"
-            && self.source == "Workspace"
+        self.state == "Open" && self.names(repo)
+    }
+
+    fn names(&self, repo: &Path) -> bool {
+        self.source == "Workspace"
             && self.checkout.as_deref() == repo.parent()
             && self.roots.contains(repo)
     }
@@ -239,7 +245,13 @@ mod tests {
         let mut missed = Board::default();
         missed.ingest("Workspace", &json!({"sessions":[]}), true);
         missed.observe(Some(&second), 122);
-        third.observe(Some(&missed), 122);
+        let mut unknown = lost.clone();
+        unknown["pid_check"] = json!("unknown");
+        let mut uncertain = poll(json!([unknown]));
+        uncertain.observe(Some(&missed), 122);
+        assert!(uncertain.rows["101-1"].git.is_empty());
+        assert!(uncertain.extra.repos.is_empty());
+        third.observe(Some(&uncertain), 122);
         assert!(third.rows["101-1"].git_partial);
         lost["scope"] = json!(["pinned"]);
         let mut cleared = poll(json!([lost]));
