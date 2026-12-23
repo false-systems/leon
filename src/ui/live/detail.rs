@@ -77,6 +77,9 @@ impl<F> Leon<F> {
             if !w.declared && w.task != "No task declared" {
                 text.push_str(&format!("\nSession: {}", w.task));
             }
+            for checkout in &w.git {
+                text.push_str(&format!("\nGit now (in scope): {}", checkout.description()));
+            }
             text
         };
         let mut lines = Vec::new();
@@ -118,7 +121,7 @@ impl<F> Leon<F> {
             for (id, w) in board.ordered() {
                 let steps = route::steps(w, id, &self.data);
                 let (step, status) = route::progress(&steps, &self.data, now);
-                lines.push(format!("{} · {}\n{step}", agent(w, id), w.state));
+                lines.push(format!("{}\n{} · {step}", agent(w, id), w.state));
                 if !status.is_empty() {
                     lines.push(status);
                 }
@@ -750,7 +753,8 @@ pub(super) fn page(
                     )
                     .flex_none(),
                 )
-                .children(checks.panel(w, picked, data, paths, cx)),
+                .children(checks.panel(w, picked, data, paths, cx))
+                .children(git::panel(w)),
         );
     body.child(
         row()

@@ -191,7 +191,7 @@ fn trace_with_uncorrelated_operation_is_partial() {
     assert!(!snapshot.warnings(None).is_empty());
 }
 
-fn fixture_git(dir: &std::path::Path) -> std::process::Command {
+pub(crate) fn fixture_git(dir: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     // A hook can pass its repository and live index to the test process.
     command

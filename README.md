@@ -30,6 +30,23 @@ It can't see unwrapped agents. An open session can be idle.
 Use `toimija intent "Fix the failing login test"` inside a session to update
 its task. A role, name or branch can identify the session, not the goal.
 
+**Git** under the task shows the current repository, branch and working
+tree status on this Mac. Open the agent for **Git now** on each matched
+checkout. Several checkouts can belong to one repo. Changes are local
+to the checkout; they may belong to another person or session. Even
+when you pin an earlier step, Git shows the latest poll, not history.
+
+Leon matches the launch directory and explicitly named checkout roots
+against Git’s worktree list for the watched clones. It doesn’t guess
+from a branch name or search unrelated directories. Git status runs once
+per matched checkout per poll, without optional index locks or a fetch.
+Ahead/behind compares with the locally known upstream when available;
+**clean** describes the outer working tree, not whether anything was
+pushed. Submodule commits are checked, not files inside submodules.
+Leon skips status if external Git clean or process filters are configured.
+Missing status is unavailable or partial. Only the summary and branch
+are kept in memory and included in copied details, never filenames or diffs.
+
 Read the line from **Start** through the declared task to the latest step.
 It shows up to four recent observations in order, not required stages or
 a percentage. A failed check followed by a passing retry gets two stops.

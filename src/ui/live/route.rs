@@ -643,7 +643,8 @@ pub(super) fn lane(
                         )
                         .when(!w.declared && w.task != "No task declared", |s| {
                             s.child(label(format!("Session: {}", w.task), MUTED).text_size(px(12.)))
-                        }),
+                        })
+                        .child(git::strip(w)),
                 )
                 .child(
                     col()

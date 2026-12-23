@@ -2,6 +2,7 @@
 use super::*;
 mod checks;
 mod detail;
+mod git;
 pub(super) use checks::Checks;
 mod route;
 pub(super) use detail::Drill;
@@ -91,6 +92,9 @@ struct Worker {
     marker_at: Option<i64>,
     line_no: usize,
     declared: bool,
+    checkout: Option<PathBuf>,
+    git: Vec<git::Checkout>,
+    git_partial: bool,
     roots: BTreeSet<PathBuf>,
     scope: Vec<String>,
     nearby: Option<Tip>,
@@ -184,6 +188,12 @@ impl Worker {
             marker_at: v["last_seen_at"].as_i64(),
             declared: v["intent"].as_str().is_some_and(|s| !s.trim().is_empty()),
             roots,
+            checkout: v["worktree"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
+            git: Vec::new(),
+            git_partial: false,
             scope: scope_labels,
             nearby: None,
             agent: line(agent),
@@ -342,9 +352,18 @@ impl Board {
                 }
             }
         }
-        if board.rows.values().any(|w| !w.roots.is_empty()) {
+        if board
+            .rows
+            .values()
+            .any(|w| w.checkout.is_some() || !w.roots.is_empty())
+        {
             for (repo, path) in paths {
                 if board.scoped_tips(repo, path).is_none() {
+                    // We cannot know which scoped paths a missing clone would
+                    // have matched. Don't summarize the others as a full set.
+                    for worker in board.rows.values_mut() {
+                        worker.git_partial = true;
+                    }
                     board
                         .gaps
                         .insert(format!("{repo}: checkout activity incomplete"));
@@ -412,18 +431,30 @@ impl Board {
     }
 
     // A folder declaration isn't authorship. Read only commits in the
-    // configured clone, never execute a command at a marker-supplied path.
+    // configured clone. Only Git's worktree list supplies status paths.
     fn scoped_tips(&mut self, repo: &str, path: &Path) -> Option<()> {
         let out = crate::local::local("git", path)
             .args(["worktree", "list", "--porcelain", "-z"])
             .output()
             .ok()?;
-        out.status.success().then_some(())?;
+        (out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty()).then_some(())?;
         let mut root = None;
         let mut tips = BTreeMap::new();
+        let common = crate::local::git_dir(path)?;
         for field in out.stdout.split(|b| *b == 0) {
             if let Some(raw) = field.strip_prefix(b"worktree ") {
-                root = Some(PathBuf::from(std::str::from_utf8(raw).ok()?));
+                let dir = PathBuf::from(std::str::from_utf8(raw).ok()?);
+                let mut status = None;
+                for worker in self
+                    .rows
+                    .values_mut()
+                    .filter(|w| w.checkout.as_ref() == Some(&dir) || w.roots.contains(&dir))
+                {
+                    let checkout =
+                        status.get_or_insert_with(|| git::Checkout::read(repo, &dir, &common));
+                    worker.git.push(checkout.clone());
+                }
+                root = Some(dir);
             } else if let Some(hash) = field.strip_prefix(b"HEAD ")
                 && let Some(dir) = root.take()
                 && self.rows.values().any(|w| w.roots.contains(&dir))
@@ -560,7 +591,7 @@ mod tests {
         super::Tools(super::TOOLS.map(|t| t.0 == program))
     }
 
-    fn session(id: &str, pid: u32) -> Value {
+    pub(super) fn session(id: &str, pid: u32) -> Value {
         json!({"agent":["/bin/codex","--model","example-v1","private prompt"],
             "id":id,"started_at":100,"pid":pid,"worktree":"/work","scope":["project"],
             "intent":"Fix tests","pid_check":"alive","liveness":"active"})
