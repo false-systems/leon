@@ -72,8 +72,8 @@ impl<F> Leon<F> {
     pub(in crate::ui) fn live_text(&self) -> Option<String> {
         let board = self.board.as_ref()?;
         let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
-        let agent = |w: &Worker, steps: &[Step<'_>]| {
-            let mut text = format!("{} · {}", w.agent, task_row(w, steps, &self.data));
+        let agent = |w: &Worker, id: &str| {
+            let mut text = format!("{} · {}", w.agent, task_row(w, id, &self.data));
             if !w.declared && w.task != "No task declared" {
                 text.push_str(&format!("\nSession: {}", w.task));
             }
@@ -88,7 +88,7 @@ impl<F> Leon<F> {
                 return None;
             }
             let (source, headline, note) = ticket_text(w, &focus, picked, &self.data, now, &steps);
-            lines.push(agent(w, &steps));
+            lines.push(agent(w, &d.id));
             lines.push(source);
             if focus.key != Key::Task {
                 lines.push(headline);
@@ -118,7 +118,7 @@ impl<F> Leon<F> {
             for (id, w) in board.ordered() {
                 let steps = route::steps(w, id, &self.data);
                 let (step, status) = route::progress(&steps, &self.data, now);
-                lines.push(format!("{} · {}\n{step}", agent(w, &steps), w.state));
+                lines.push(format!("{} · {}\n{step}", agent(w, id), w.state));
                 if !status.is_empty() {
                     lines.push(status);
                 }
@@ -326,24 +326,21 @@ fn neighbors(w: &Worker, sample: Sample, data: &Snapshot, d: &Drill) -> String {
 
 // Session metadata is stable across polls. These labels are presentation,
 // never a task boundary or a reason to attribute someone else's activity.
-pub(super) fn task_row(w: &Worker, steps: &[Step<'_>], data: &Snapshot) -> String {
+pub(super) fn task_row(w: &Worker, id: &str, data: &Snapshot) -> String {
     if w.declared {
         return w.task.clone();
     }
-    let mut work = steps.iter().filter_map(|s| match s {
-        Step::Record(e) if !e.work.is_empty() => Some(&e.work),
-        _ => None,
-    });
+    // A launch may be the only event with a work ID. It is not a progress stop.
+    let records = data.events.iter().filter(|e| route::linked(w, id, e));
+    let mut work = records.clone().map(|e| &e.work).filter(|id| !id.is_empty());
     if let Some(id) = work.next()
         && work.all(|other| other == id)
         && let Some(title) = data.titles.get(id)
     {
         return format!("Shared goal: {title}");
     }
-    for s in steps.iter().rev() {
-        if let Step::Record(e) = s
-            && let Some(title) = data.subjects.get(e)
-        {
+    for e in records {
+        if let Some(title) = data.subjects.get(e) {
             return format!("Linked change: {title}");
         }
     }
@@ -351,11 +348,11 @@ pub(super) fn task_row(w: &Worker, steps: &[Step<'_>], data: &Snapshot) -> Strin
 }
 
 fn task_progress(steps: &[Step<'_>], data: &Snapshot) -> String {
-    let mut seen = BTreeSet::new();
+    let mut latest = BTreeMap::new();
     let mut lines = Vec::new();
     for &step in steps.iter().rev() {
         if let Step::Record(e) = step
-            && seen.insert((&e.repo, &e.kind))
+            && *latest.entry((&e.repo, &e.kind)).or_insert(e.at) == e.at
         {
             let change = data
                 .subjects
@@ -406,7 +403,7 @@ fn ticket_text(
                 "SESSION CONTEXT"
             }
             .to_owned(),
-            task_row(w, steps, data),
+            task_row(w, &focus.id, data),
             task_progress(steps, data),
         ),
         Key::Latest => (
@@ -642,7 +639,7 @@ pub(super) fn page(
             (
                 Key::Task,
                 if w.declared { "Task" } else { "Context" },
-                task_row(w, &steps, data),
+                task_row(w, &d.id, data),
                 false,
             ),
             (Key::Start, "Opened", stamp(w.started), false),
@@ -883,12 +880,50 @@ mod tests {
     }
 
     #[test]
+    fn launch_work_id_supplies_context_but_never_a_result() {
+        let mut v = crate::ui::tests::view();
+        v.switch(Tab::Live);
+        let mut b = session();
+        b.rows.get_mut("a").unwrap().declared = false;
+        v.board = Some(b);
+        v.data.titles.insert("launch".into(), "Repair login".into());
+        v.data.events = vec![Event {
+            kind: "work.started".into(),
+            work: "launch".into(),
+            ..record(100, "started")
+        }];
+        let board = v.copy_text().unwrap();
+        assert!(board.contains("Shared goal: Repair login") && board.contains("No step reported"));
+        v.board
+            .as_mut()
+            .unwrap()
+            .rows
+            .get_mut("a")
+            .unwrap()
+            .task_since = 105;
+        assert!(!v.copy_text().unwrap().contains("Repair login"));
+    }
+
+    #[test]
+    fn tied_results_do_not_mask_a_failure() {
+        let events = [
+            record(109, "cached"),
+            record(110, "failed"),
+            record(110, "passed"),
+        ];
+        let progress =
+            super::task_progress(&events.each_ref().map(Step::Record), &Snapshot::default());
+        assert!(progress.contains("Checks failed") && progress.contains("Checks passed"));
+        assert!(!progress.contains("Checks reused"));
+    }
+
+    #[test]
     fn task_stops_distinguish_agents_sharing_the_same_worktree() {
         let b = session();
         let data = Snapshot::default();
         assert_eq!(b.rows["a"].place, b.rows["b"].place);
-        assert_eq!(super::task_row(&b.rows["a"], &[], &data), "Fix tests");
-        assert_eq!(super::task_row(&b.rows["b"], &[], &data), "Other work");
+        assert_eq!(super::task_row(&b.rows["a"], "a", &data), "Fix tests");
+        assert_eq!(super::task_row(&b.rows["b"], "b", &data), "Other work");
     }
 
     #[test]

@@ -89,6 +89,10 @@ impl Step<'_> {
     }
 }
 
+pub(super) fn linked(w: &Worker, id: &str, e: &Event) -> bool {
+    e.operation == id && e.at.timestamp() >= w.task_since
+}
+
 pub(super) fn steps<'a>(w: &'a Worker, id: &str, data: &'a Snapshot) -> Vec<Step<'a>> {
     // Store order is newest first. At equal resolution prefer a recorded
     // outcome to an old sample. Never infer individual activity from a shared ID.
@@ -101,9 +105,7 @@ pub(super) fn steps<'a>(w: &'a Worker, id: &str, data: &'a Snapshot) -> Vec<Step
     let events: Vec<_> = data
         .events
         .iter()
-        .filter(|e| {
-            e.operation == id && e.kind != "work.started" && e.at.timestamp() >= w.task_since
-        })
+        .filter(|e| linked(w, id, e) && e.kind != "work.started")
         .map(Step::Record)
         .collect();
     if events.is_empty()
@@ -586,7 +588,7 @@ pub(super) fn lane(
                         .w(relative(0.47))
                         .pr_6()
                         .gap_1()
-                        .child(text(detail::task_row(w, &stops, data)))
+                        .child(text(detail::task_row(w, id, data)))
                         .when(!w.declared && w.task != "No task declared", |s| {
                             s.child(label(format!("Session: {}", w.task), MUTED).text_size(px(12.)))
                         }),
