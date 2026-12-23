@@ -77,7 +77,11 @@ impl<F> Leon<F> {
             if !w.declared && w.task != "No task declared" {
                 text.push_str(&format!("\nSession: {}", w.task));
             }
-            for checkout in &w.git {
+            if w.git_partial {
+                text.push('\n');
+                text.push_str(git::PARTIAL);
+            }
+            for checkout in git::ordered(&w.git) {
                 text.push_str(&format!("\nGit now (in scope): {}", checkout.description()));
             }
             text
@@ -935,6 +939,20 @@ mod tests {
             super::task_progress(&events.each_ref().map(Step::Record), &Snapshot::default());
         assert!(progress.contains("Checks failed") && progress.contains("Checks passed"));
         assert!(!progress.contains("Checks reused"));
+    }
+
+    #[test]
+    fn copying_the_board_or_agent_keeps_the_git_coverage_warning() {
+        let mut v = crate::ui::tests::view();
+        v.switch(Tab::Live);
+        let mut b = session();
+        b.rows.get_mut("a").unwrap().git_partial = true;
+        v.board = Some(b);
+        assert!(v.copy_text().unwrap().contains("Partial Git status"));
+        v.route_key("enter");
+        assert!(v.copy_text().unwrap().contains("Partial Git status"));
+        v.route_key("right");
+        assert!(!v.copy_text().unwrap().contains("Partial Git status"));
     }
 
     #[test]

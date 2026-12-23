@@ -31,8 +31,11 @@ Use `toimija intent "Fix the failing login test"` inside a session to update
 its task. A role, name or branch can identify the session, not the goal.
 
 **Git** under the task shows the current repository, branch and working
-tree status on this Mac. Open the agent for **Git now** on each matched
-checkout. Several checkouts can belong to one repo. Changes are local
+tree status on this Mac. If just one checkout has changes, the board
+names that branch. Open the agent for **Git now** to see staged changes,
+unstaged changes and untracked files, followed by any known difference
+from upstream. Conflicts and changed checkouts come first. Several
+checkouts can belong to one repo. Changes are local
 to the checkout; they may belong to another person or session. Even
 when you pin an earlier step, Git shows the latest poll, not history.
 
@@ -41,7 +44,7 @@ against Git’s worktree list for the watched clones. It doesn’t guess
 from a branch name or search unrelated directories. Git status runs once
 per matched checkout per poll, without optional index locks or a fetch.
 Ahead/behind compares with the locally known upstream when available;
-**clean** describes the outer working tree, not whether anything was
+**No file changes** describes the outer working tree, not whether anything was
 pushed. Submodule commits are checked, not files inside submodules.
 Leon skips status if external Git clean or process filters are configured.
 Missing status is unavailable or partial. Only the summary and branch

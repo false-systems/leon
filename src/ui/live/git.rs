@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const PARTIAL: &str = "Partial Git status · not all checkouts could be read";
+
 // A snapshot of a checkout, never an assertion about the agent's changes.
 #[derive(Clone)]
 pub(super) struct Checkout {
@@ -160,94 +162,149 @@ impl Checkout {
             status: Status::read(dir, common),
         }
     }
-    pub(super) fn description(&self) -> String {
-        let Some(s) = &self.status else {
-            return format!("{} · Git unavailable", self.repo);
-        };
-        let mut text = format!(
-            "{} / {} · {}",
-            self.repo,
-            s.branch,
-            if s.changes.is_empty() {
-                "clean".into()
-            } else {
-                s.changes.join(", ")
-            }
-        );
-        if !s.tracking.is_empty() {
-            text.push_str(" · ");
-            text.push_str(&s.tracking);
+    fn location(&self) -> String {
+        match &self.status {
+            Some(s) => format!("{} / {}", self.repo, s.branch),
+            None => self.repo.clone(),
         }
-        text
+    }
+
+    fn state(&self) -> State {
+        match self.status.as_ref().map(|s| s.changes.as_slice()) {
+            None => State::Unknown,
+            Some([]) => State::Clean,
+            Some(["conflicts", ..]) => State::Conflict,
+            Some(_) => State::Changed,
+        }
+    }
+
+    fn explanation(&self) -> String {
+        let Some(s) = &self.status else {
+            return "Git status unavailable".into();
+        };
+        let mut parts: Vec<String> = s
+            .changes
+            .iter()
+            .map(|change| {
+                match *change {
+                    "conflicts" => "Unresolved conflicts",
+                    "staged" => "Staged for commit",
+                    "modified" => "Unstaged changes",
+                    "untracked" => "Untracked files",
+                    other => other,
+                }
+                .to_owned()
+            })
+            .collect();
+        if parts.is_empty() {
+            parts.push("No file changes".into());
+        }
+        if !s.tracking.is_empty() {
+            parts.push(if s.tracking == "tracking unknown" {
+                "Upstream comparison unavailable".into()
+            } else {
+                format!("Commits vs upstream: {}", s.tracking)
+            });
+        }
+        parts.join(" · ")
+    }
+
+    pub(super) fn description(&self) -> String {
+        format!("{} · {}", self.location(), self.explanation())
     }
 }
 
-// Keep the state visible even when the branch needs to be elided.
-fn summary(checkouts: &[Checkout], mut partial: bool) -> (String, String) {
-    match checkouts {
-        [] if partial => ("Checkout list incomplete".into(), "partial".into()),
-        [] => ("No watched checkout matched".into(), String::new()),
-        [one] if !partial => {
-            let Some(status) = &one.status else {
-                return (one.repo.clone(), "unavailable".into());
-            };
-            let mut state = match status.changes.as_slice() {
-                [] => "clean".to_owned(),
-                ["conflicts", ..] => "conflicts".into(),
-                [only] => only.to_string(),
-                [a, b] => format!("{a} + {b}"),
-                _ => "changes".into(),
-            };
-            if !status.tracking.is_empty() {
-                state.push_str(" · ");
-                state.push_str(&status.tracking);
+// Order by what needs attention, keeping the original order within each group.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum State {
+    Conflict,
+    Changed,
+    Unknown,
+    Clean,
+}
+
+pub(super) fn ordered(checkouts: &[Checkout]) -> Vec<&Checkout> {
+    let mut list: Vec<_> = checkouts.iter().collect();
+    list.sort_by_key(|c| c.state());
+    list
+}
+
+fn summary(checkouts: &[Checkout], partial: bool) -> (String, String) {
+    let list = ordered(checkouts);
+    let Some(first) = list.first() else {
+        return (
+            if partial {
+                "Repo list incomplete"
+            } else {
+                "No matching repo in Leon"
             }
-            (format!("{} / {}", one.repo, status.branch), state)
-        }
-        many => {
-            let names = many
-                .iter()
-                .map(|c| c.repo.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut changed = 0;
-            let mut conflict = false;
-            for g in many {
-                if let Some(s) = &g.status {
-                    changed += usize::from(!s.changes.is_empty());
-                    conflict |= s.changes.contains(&"conflicts");
-                } else {
-                    partial = true;
-                }
-            }
-            let state = match (partial, conflict) {
-                (true, true) => "conflicts · partial".into(),
-                (true, false) => "partial".into(),
-                (false, true) => "conflicts".into(),
-                (false, false) if changed == 0 => format!("{} checkouts · clean", many.len()),
-                _ => format!("{changed} of {} changed", many.len()),
-            };
-            (names, state)
-        }
-    }
+            .into(),
+            String::new(),
+        );
+    };
+    let conflict = first.state() == State::Conflict;
+    let changed = list
+        .iter()
+        .take_while(|c| c.state() <= State::Changed)
+        .count();
+    let incomplete = partial || list.iter().any(|c| c.state() == State::Unknown);
+    let location = if list.len() == 1 || changed == 1 {
+        first.location()
+    } else {
+        let relevant = if changed > 0 {
+            &list[..changed]
+        } else {
+            &list[..]
+        };
+        relevant
+            .iter()
+            .map(|c| c.repo.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let state = match (conflict, incomplete, changed) {
+        (true, true, _) => "Conflicts · partial status".into(),
+        (true, false, _) => "Unresolved conflicts".into(),
+        (_, true, _) if list.len() == 1 && !partial => "Status unavailable".into(),
+        (_, true, 0) => "Partial status".into(),
+        (_, true, _) => "Changes · partial status".into(),
+        (_, _, 0) if list.len() > 1 => format!("{} checkouts · No file changes", list.len()),
+        (_, _, 0) => "No file changes".into(),
+        (_, _, _) if list.len() == 1 => "Uncommitted changes".into(),
+        _ => format!("{changed} of {} checkouts changed", list.len()),
+    };
+    (location, state)
 }
 
 pub(super) fn strip(w: &Worker) -> Div {
-    let (repo, state) = summary(&w.git, w.git_partial);
+    let (location, state) = summary(&w.git, w.git_partial);
+    let clean = !w.git_partial && w.git.iter().all(|c| c.state() == State::Clean);
     row()
         .gap_2()
+        .min_w_0()
         .child(label("GIT", PAPER).px_1().bg(rgb(INK)).flex_none())
-        .child(label(repo, INK).text_size(px(12.)).truncate().min_w_0())
+        .child(
+            label(location, INK)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(13.))
+                .truncate()
+                .min_w_0(),
+        )
         .when(!state.is_empty(), |r| {
             r.child(
-                label(
-                    format!("· {state}"),
-                    if state.contains("clean") { MUTED } else { RUST },
-                )
-                .text_size(px(12.))
-                .flex_none(),
+                row()
+                    .gap_2()
+                    .flex_none()
+                    .child(div().w(px(1.)).h(px(14.)).bg(rgb(RULE)))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if clean { MUTED } else { RUST }))
+                            .child(state),
+                    ),
             )
         })
 }
@@ -258,18 +315,30 @@ pub(super) fn panel(w: &Worker) -> Option<Div> {
             .mt_3()
             .pt_2()
             .flex_none()
-            .gap_1()
+            .gap_2()
             .border_t_1()
             .border_color(rgb(INK))
-            .child(label("GIT NOW  /  WATCHED CHECKOUTS IN SCOPE", MUTED))
-            .when(w.git_partial, |s| {
-                s.child(label("Partial · not all checkouts could be read", RUST))
-            })
-            .children(
-                w.git
-                    .iter()
-                    .map(|g| label(g.description(), INK).text_size(px(13.))),
-            )
+            .child(label("GIT NOW  /  ON THIS MAC", MUTED))
+            .when(w.git_partial, |s| s.child(label(PARTIAL, RUST)))
+            .children(ordered(&w.git).into_iter().map(|g| {
+                let ink = if g.state() == State::Clean {
+                    MUTED
+                } else {
+                    RUST
+                };
+                row()
+                    .items_start()
+                    .gap_3()
+                    .child(div().w(px(6.)).h(px(19.)).bg(rgb(ink)).flex_none())
+                    .child(
+                        col().flex_1().min_w_0().child(title(g.location())).child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(rgb(ink))
+                                .child(g.explanation()),
+                        ),
+                    )
+            }))
     })
 }
 
@@ -281,6 +350,30 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn lead_with_the_changed_branch_not_the_first_checkout() {
+        let checkout = |branch: &str, changes| Checkout {
+            repo: "demo".into(),
+            status: Some(Status {
+                branch: branch.into(),
+                changes,
+                tracking: "2 ahead".into(),
+            }),
+        };
+        let rows = [
+            checkout("main", vec![]),
+            checkout("fix/profile", vec!["staged", "modified"]),
+        ];
+        assert_eq!(summary(&rows, false).0, "demo / fix/profile");
+        assert_eq!(summary(&rows[..1], false).1, "No file changes");
+        let clean = [rows[0].clone(), checkout("fix/profile", vec![])];
+        assert_eq!(summary(&clean, false).1, "2 checkouts · No file changes");
+        assert_eq!(summary(&rows[..1], true).1, "Partial status");
+        assert_eq!(summary(&rows, true).1, "Changes · partial status");
+        assert_eq!(summary(&rows[1..], false).1, "Uncommitted changes");
+        assert!(rows[0].description().contains("2 ahead"));
+    }
+
+    #[test]
     fn conflicts_survive_partial_coverage_and_no_upstream_is_not_a_pass() {
         let report = "# branch.oid abcdef012345\n# branch.head fix\n# branch.upstream origin/fix\n# branch.ab +3 -2\nu UU N... 1 1 1 1 x x x name\n";
         let g = Checkout {
@@ -289,13 +382,16 @@ mod tests {
         };
         assert_eq!(
             g.description(),
-            "demo / fix · conflicts · 3 ahead · 2 behind"
+            "demo / fix · Unresolved conflicts · Commits vs upstream: 3 ahead · 2 behind"
         );
         let unknown = Checkout {
             repo: "other".into(),
             status: None,
         };
-        assert_eq!(summary(&[g, unknown], false).1, "conflicts · partial");
+        assert_eq!(
+            summary(&[g, unknown], false).1,
+            "Conflicts · partial status"
+        );
         assert!(Status::parse("# branch.head main\n").is_none());
         assert!(Status::parse("# branch.oid abcdef012345\n# branch.head main\n?\n").is_none());
         let detached =
@@ -387,19 +483,31 @@ mod tests {
         b.scoped_tips("demo", &main).unwrap();
         assert_eq!(b.rows["a"].git.len(), 1);
         let desc = b.rows["a"].git[0].description();
-        for expected in ["demo", "fix/ticket", "staged", "modified", "untracked"] {
+        for expected in [
+            "demo",
+            "fix/ticket",
+            "Staged for commit",
+            "Unstaged changes",
+            "Untracked files",
+        ] {
             assert!(desc.contains(expected), "{desc}");
         }
         assert!(!desc.contains("private"));
         assert!(b.rows["a"].nearby.is_none());
-        assert_eq!(summary(&b.rows["a"].git, true).1, "partial");
+        assert_eq!(
+            summary(&b.rows["a"].git, true).1,
+            "Changes · partial status"
+        );
         assert_eq!(b.rows["b"].git.len(), 2);
-        assert_eq!(summary(&b.rows["b"].git, false).1, "1 of 2 changed");
+        assert_eq!(
+            summary(&b.rows["b"].git, false).1,
+            "1 of 2 checkouts changed"
+        );
         assert!(
             b.rows["b"]
                 .git
                 .iter()
-                .any(|g| g.description().contains("main · clean"))
+                .any(|g| g.description().contains("main · No file changes"))
         );
         let common = crate::local::git_dir(&main).unwrap();
         git(&linked, &["config", "filter.example.clean", "cat"]);
