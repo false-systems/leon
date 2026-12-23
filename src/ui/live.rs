@@ -1,6 +1,8 @@
 //! Display-only projection of Toimija's open sessions, not a second event store.
 use super::*;
+mod checks;
 mod detail;
+pub(super) use checks::Checks;
 mod route;
 pub(super) use detail::Drill;
 use serde_json::Value;
@@ -26,12 +28,55 @@ struct Boundary {
     declared: bool,
 }
 
+// A poll can see multiple children. Prefer specific actions over launchers,
+// irrespective of ps order. The set describes co-occurrence, not ancestry.
+const TOOLS: [(&str, &str, &str); 5] = [
+    ("clippy-driver", "Clippy", "Linting Rust"),
+    ("rustfmt", "rustfmt", "Formatting Rust"),
+    ("rustc", "rustc", "Compiling Rust"),
+    ("sykli", "Sykli", "Sykli active"),
+    ("cargo", "Cargo", "Cargo active"),
+];
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Tools([bool; TOOLS.len()]);
+
+impl Tools {
+    fn seen(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        TOOLS
+            .iter()
+            .zip(self.0)
+            .filter_map(|(&(_, name, action), present)| present.then_some((name, action)))
+    }
+
+    fn action(&self) -> &'static str {
+        self.seen()
+            .next()
+            .map_or("Tool active", |(_, action)| action)
+    }
+
+    fn names(&self) -> String {
+        self.seen()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sample {
     first: i64,
     last: i64,
-    name: &'static str,
+    tools: Tools,
 }
+struct Tip {
+    at: i64,
+    repo: String,
+    commit: String,
+    tree: String,
+    subject: String,
+}
+
 struct Worker {
     source: String,
     agent: String,
@@ -40,7 +85,7 @@ struct Worker {
     started: i64,
     state: &'static str,
     pid: Option<u32>,
-    running: Option<&'static str>,
+    running: Option<Tools>,
     samples: Vec<Sample>,
     task_since: i64,
     marker_at: Option<i64>,
@@ -48,7 +93,7 @@ struct Worker {
     declared: bool,
     roots: BTreeSet<PathBuf>,
     scope: Vec<String>,
-    nearby: Option<(i64, String, String)>,
+    nearby: Option<Tip>,
 }
 
 fn line(s: &str) -> String {
@@ -234,7 +279,7 @@ impl Board {
                 worker.samples.push(Sample {
                     first: now,
                     last: now,
-                    name: tool,
+                    tools: tool,
                 });
                 if worker.samples.len() > route::LIMIT + 1 {
                     worker.samples.remove(0);
@@ -342,15 +387,9 @@ impl Board {
                 continue;
             };
             parents.insert(pid, (parent, name));
-            let step = match name {
-                "rustc" => "Compiling",
-                "clippy-driver" => "Checking code",
-                "rustfmt" => "Formatting",
-                "cargo" => "Running Cargo",
-                "sykli" => "Running Sykli",
-                _ => continue,
-            };
-            work.push((parent, step));
+            if let Some(tool) = TOOLS.iter().position(|t| t.0 == name) {
+                work.push((parent, tool));
+            }
         }
         for (mut parent, step) in work {
             for _ in 0..32 {
@@ -363,7 +402,7 @@ impl Board {
                         .values_mut()
                         .find(|w| w.pid == Some(parent) && w.state == "Open")
                     {
-                        w.running = Some(step);
+                        w.running.get_or_insert_default().0[step] = true;
                     }
                     break;
                 }
@@ -409,7 +448,7 @@ impl Board {
                 "--no-show-signature",
                 "--no-patch",
                 "--no-notes",
-                "--format=%H%x00%ct%x00%s",
+                "--format=%H%x00%T%x00%ct%x00%s",
             ])
             .args(tips.keys())
             .arg("--")
@@ -417,16 +456,24 @@ impl Board {
             .ok()?;
         log.status.success().then_some(())?;
         for entry in String::from_utf8_lossy(&log.stdout).lines() {
-            let mut fields = entry.splitn(3, '\0');
-            let dirs = tips.get(fields.next()?)?;
+            let mut fields = entry.splitn(4, '\0');
+            let commit = fields.next()?;
+            let dirs = tips.get(commit)?;
+            let tree = fields.next()?;
             let at = fields.next()?.parse().ok()?;
             let subject: String = fields.next()?.chars().take(120).collect();
             for worker in self.rows.values_mut() {
                 if at >= worker.started
                     && dirs.iter().any(|p| worker.roots.contains(p))
-                    && worker.nearby.as_ref().is_none_or(|(t, _, _)| at > *t)
+                    && worker.nearby.as_ref().is_none_or(|t| at > t.at)
                 {
-                    worker.nearby = Some((at, repo.into(), subject.clone()));
+                    worker.nearby = Some(Tip {
+                        at,
+                        repo: repo.into(),
+                        commit: commit.into(),
+                        tree: tree.into(),
+                        subject: subject.clone(),
+                    });
                 }
             }
         }
@@ -435,7 +482,7 @@ impl Board {
 }
 
 impl Leon {
-    pub(super) fn live(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn live(&mut self, cx: &mut Context<Self>) -> Div {
         let mut page = col()
             .size_full()
             .bg(rgb(route::STOCK))
@@ -444,8 +491,16 @@ impl Leon {
             return page.child(div().mx_8().child(title("Reading open sessions…")));
         };
         if let Some(drill) = &self.drill {
-            return page.child(detail::page(drill, board, &self.data, cx));
+            return page.child(detail::page(
+                drill,
+                board,
+                &self.data,
+                &mut self.checks,
+                &self.library.checkouts,
+                cx,
+            ));
         }
+        self.checks = Checks::default();
         let mut list = col()
             .mx_8()
             .flex_1()
@@ -500,6 +555,10 @@ mod tests {
     use super::{Board, Event, Path, Snapshot, Value, route};
     use serde_json::json;
 
+    fn tool(program: &str) -> super::Tools {
+        super::Tools(super::TOOLS.map(|t| t.0 == program))
+    }
+
     fn session(id: &str, pid: u32) -> Value {
         json!({"agent":["/bin/codex","--model","example-v1","private prompt"],
             "id":id,"started_at":100,"pid":pid,"worktree":"/work","scope":["project"],
@@ -548,6 +607,29 @@ mod tests {
     }
 
     #[test]
+    fn cargo_does_not_hide_the_work_it_launched() {
+        for rows in [
+            "13 12 clippy-driver\n12 11 cargo\n11 10 sykli",
+            "11 10 sykli\n12 11 cargo\n13 12 clippy-driver",
+        ] {
+            let mut board = Board::default();
+            board.ingest("project", &json!({"sessions":[session("a",10)]}), false);
+            board.running(&format!("10 1 toimija\n{rows}"));
+            board.observe(None, 115);
+            let worker = &board.rows["a"];
+            let data = Snapshot::default();
+            let stops = route::steps(worker, "a", &data);
+            assert_eq!(stops[0].caption(), "Linting Rust");
+            let (_, evidence) = stops[0].detail(&data, 120);
+            assert!(
+                evidence.contains("Clippy")
+                    && evidence.contains("Cargo")
+                    && evidence.contains("Sykli")
+            );
+        }
+    }
+
+    #[test]
     fn nested_and_unknown_workers_do_not_advance_the_parent() {
         let mut board = Board::default();
         let mut stale = session("stale", 30);
@@ -558,7 +640,7 @@ mod tests {
             false,
         );
         board.running("10 1 /bin/toimija\n11 10 codex\n20 11 /Tool Suite/toimija\n22 20 /bin/cargo\n30 1 toimija\n31 30 rustc\n40 11 toimija\n41 40 rustc");
-        assert_eq!(board.rows["b"].running, Some("Running Cargo"));
+        assert_eq!(board.rows["b"].running, Some(tool("cargo")));
         assert!(board.rows["a"].running.is_none());
         assert!(board.rows["stale"].running.is_none());
         board.observe(None, 150);
@@ -575,7 +657,7 @@ mod tests {
             [super::Sample {
                 first: 150,
                 last: 150,
-                name: "Running Cargo"
+                tools: tool("cargo")
             }]
         );
         assert!(next.rows["c"].samples.is_empty());
@@ -620,18 +702,18 @@ mod tests {
             board.observe(previous, at);
             board
         };
-        let start = scan(None, "Fix tests", Some("Compiling"), 115);
-        let same = scan(Some(&start), "Fix tests", Some("Compiling"), 120);
+        let start = scan(None, "Fix tests", Some(tool("rustc")), 115);
+        let same = scan(Some(&start), "Fix tests", Some(tool("rustc")), 120);
         assert_eq!(
             same.rows["a"].samples,
             [super::Sample {
                 first: 115,
                 last: 120,
-                name: "Compiling"
+                tools: tool("rustc")
             }]
         );
         let pause = scan(Some(&same), "Fix tests", None, 125);
-        let retry = scan(Some(&pause), "Fix tests", Some("Compiling"), 130);
+        let retry = scan(Some(&pause), "Fix tests", Some(tool("rustc")), 130);
         let after = scan(Some(&retry), "Fix tests", None, 140);
         let result = |at, status: &str| Event {
             operation: "a".into(),

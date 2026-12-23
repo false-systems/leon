@@ -7,24 +7,24 @@ pub(in crate::ui) enum Key {
     Start,
     Task,
     Record(String, String),
-    Tool(i64, &'static str),
-    Context(i64, String, String),
+    Tool(i64, Tools),
+    Context(String, String),
 }
 
 impl Key {
     pub(super) fn of(s: Step<'_>) -> Self {
         match s {
             Step::Record(e) => Self::Record(e.repo.clone(), e.id.clone()),
-            Step::Tool(t, _) => Self::Tool(t.first, t.name),
-            Step::Context(t, r, subject) => Self::Context(t, r.into(), subject.into()),
+            Step::Tool(t, _) => Self::Tool(t.first, t.tools),
+            Step::Context(t) => Self::Context(t.repo.clone(), t.commit.clone()),
         }
     }
     fn matches(&self, s: Step<'_>) -> bool {
         match (self, s) {
             (Self::Record(repo, id), Step::Record(e)) => repo == &e.repo && id == &e.id,
-            (Self::Tool(at, name), Step::Tool(t, _)) => *at == t.first && *name == t.name,
-            (Self::Context(t, r, a), Step::Context(at, repo, subject)) => {
-                *t == at && r == repo && a == subject
+            (Self::Tool(at, name), Step::Tool(t, _)) => *at == t.first && *name == t.tools,
+            (Self::Context(repo, commit), Step::Context(t)) => {
+                *repo == t.repo && *commit == t.commit
             }
             _ => false,
         }
@@ -134,7 +134,7 @@ impl<F> Leon<F> {
     }
 }
 
-fn stamp(time: i64) -> String {
+pub(super) fn stamp(time: i64) -> String {
     chrono::DateTime::from_timestamp(time, 0)
         .map(|t| t.format("%d %b  %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "Time unavailable".into())
@@ -167,24 +167,11 @@ fn later_result<'a>(event: &Event, data: &'a Snapshot) -> Option<&'a Event> {
     Some(first)
 }
 
-fn explain(step: Step<'_>) -> &'static str {
-    match step {
-        Step::Record(e) => e.explanation(),
-        Step::Tool(_, true) => "Leon saw this tool running under the agent. No outcome is implied.",
-        Step::Tool(_, false) => {
-            "The tool was running at this observation. Its exit status was not recorded here."
-        }
-        Step::Context(..) => {
-            "This commit is in a checkout the agent named. It isn't linked to this session and may be someone else's work."
-        }
-    }
-}
-
 // A magnified version of the signal at the selected stop. Never put a
 // pass mark on a sampled process, a commit link, or a scoped Git tip.
 fn signal(step: Option<Step<'_>>, line: usize, color: u32) -> impl IntoElement {
     let problem = step.is_some_and(Step::problem);
-    let pass = matches!(step,Some(Step::Record(e)) if matches!(e.status.as_str(),"passed"|"fine"));
+    let pass = step.is_some_and(Step::passed);
     let ink = if problem {
         0xd8371e
     } else if pass {
@@ -237,6 +224,28 @@ fn signal(step: Option<Step<'_>>, line: usize, color: u32) -> impl IntoElement {
     .size_full()
 }
 
+// Show the neighboring observations, not a guessed exit status.
+fn neighbors(w: &Worker, sample: Sample, data: &Snapshot, d: &Drill) -> String {
+    let stops = route::steps(w, &d.id, data);
+    let Some(i) = stops.iter().position(|&s| d.key.matches(s)) else {
+        return String::new();
+    };
+    let mut lines = vec![];
+    if let Some(s) = stops[..i].last() {
+        lines.push(format!(
+            "Before   /   {} · {}",
+            s.caption(),
+            stamp(s.time())
+        ));
+    }
+    if let Some(s) = stops.get(i + 1) {
+        lines.push(format!("Next   /   {} · {}", s.caption(), stamp(s.time())));
+    } else if sample.tools.action() == "Cargo active" || sample.tools.action() == "Sykli active" {
+        lines.push("No later result linked to this session.".into());
+    }
+    lines.join("\n")
+}
+
 // One ticket, one observation. Keep timestamps and the source visible alongside the claim.
 fn ticket(
     w: &Worker,
@@ -251,10 +260,7 @@ fn ticket(
         Key::Start => (
             format!("SESSION   /   {}", stamp(w.started)),
             format!("{} opened in {}", w.agent, w.place),
-            format!(
-                "{} · An open session can be idle.\nSession {}",
-                w.state, focus.id
-            ),
+            format!("{} · Session {}", w.state, focus.id),
         ),
         Key::Task => (
             if w.declared {
@@ -264,16 +270,16 @@ fn ticket(
             }
             .to_owned(),
             w.task.clone(),
-            if w.declared {
-                "This is the agent’s stated goal. The steps show what was actually observed."
-            } else {
-                "No explicit task was declared. A role, branch or session name can provide context."
-            }
-            .to_owned(),
+            format!("{} · {} · {}", w.agent, w.place, w.state),
         ),
         Key::Latest => (
-            "SESSION ACTIVITY".into(),"No step reported".into(),
-            "No tool activity or linked result is visible for this task. An open session alone does not establish progress.".into()
+            "SESSION ACTIVITY".into(),
+            "No step reported".into(),
+            format!(
+                "{} opened {}. No tool or result linked to this task yet.",
+                w.agent,
+                stamp(w.started)
+            ),
         ),
         _ if step.is_none() => (
             "NO LONGER VISIBLE".into(),
@@ -282,14 +288,33 @@ fn ticket(
         ),
         _ => {
             let s = step.unwrap();
-            let (headline, _) = s.detail(data, now);
-            let mut note = explain(s).to_owned();
+            let (mut headline, _) = s.detail(data, now);
+            let mut note = String::new();
             let source = match s {
                 Step::Record(e) => {
                     link = Some(focus.clone());
-                    if let Some(newer)=later_result(e,data){
-                        let revision=if e.commit.is_empty(){"same files"}else{"same commit"};
-                        note.push_str(&format!("\nLater on the {revision}: {} · {}",Step::Record(newer).caption(),stamp(newer.at.timestamp())));
+                    if e.kind == "review.verdict" {
+                        note = format!(
+                            "Compared with {}.",
+                            e.detail
+                                .strip_prefix("Base ")
+                                .map(crate::event::short)
+                                .unwrap_or("an unknown base")
+                        );
+                    } else if e.kind != "check.finished" || e.status == "cached" {
+                        note = e.explanation().into();
+                    }
+                    if let Some(newer) = later_result(e, data) {
+                        let revision = if e.commit.is_empty() {
+                            "same files"
+                        } else {
+                            "same commit"
+                        };
+                        note.push_str(&format!(
+                            "\nLater on the {revision}: {} · {}",
+                            Step::Record(newer).caption(),
+                            stamp(newer.at.timestamp())
+                        ));
                     }
                     let subject = data.subjects.get(e).filter(|_| e.kind != "session.traced");
                     if let Some(title) = subject {
@@ -302,10 +327,37 @@ fn ticket(
                         e.summary()
                     )
                 }
-                Step::Tool(t, _) => format!("LOCAL TOOL   /   First seen {}", stamp(t.first)),
-                Step::Context(_, repo, _) => format!("GIT   /   {repo}"),
+                Step::Tool(t, live) => {
+                    let seen = if t.first == t.last {
+                        format!("Seen once · {}", stamp(t.first))
+                    } else {
+                        format!("First {} · Last {}", stamp(t.first), stamp(t.last))
+                    };
+                    let action = match t.tools.action() {
+                        "Cargo active" => "Cargo · subcommand unknown",
+                        "Sykli active" => "Sykli · operation unknown",
+                        action => action,
+                    };
+                    let status = if live { "LIVE" } else { "OBSERVED" };
+                    note = neighbors(w, t, data, focus);
+                    headline = action.into();
+                    format!("{status}   /   {}\n{seen}", t.tools.names())
+                }
+                Step::Context(t) => {
+                    headline = t.subject.clone();
+                    format!(
+                        "GIT   /   {}   /   {}",
+                        t.repo,
+                        crate::event::short(&t.commit)
+                    )
+                }
             };
-            (format!("{source}\n{}", stamp(s.time())), headline, note)
+            let source = if matches!(s, Step::Tool(..)) {
+                source
+            } else {
+                format!("{source}\n{}", stamp(s.time()))
+            };
+            (source, headline, note.trim().to_owned())
         }
     };
     let mut body = col()
@@ -335,7 +387,9 @@ fn ticket(
                         ),
                 ),
         )
-        .child(div().text_size(px(16.)).line_height(px(22.)).child(note));
+        .when(!note.is_empty(), |b| {
+            b.child(div().text_size(px(16.)).line_height(px(22.)).child(note))
+        });
     if let Some(target) = link {
         body = body.child(row().child(button(
             "event-link",
@@ -345,7 +399,7 @@ fn ticket(
             move |v| v.open_record(&target),
         )));
     }
-    if !w.scope.is_empty() {
+    if step.is_none() && !w.scope.is_empty() {
         let places = w.scope.join("   ·   ");
         body = body.child(
             div()
@@ -359,7 +413,14 @@ fn ticket(
     body
 }
 
-pub(super) fn page(d: &Drill, board: &Board, data: &Snapshot, cx: &mut Context<Leon>) -> Div {
+pub(super) fn page(
+    d: &Drill,
+    board: &Board,
+    data: &Snapshot,
+    checks: &mut Checks,
+    paths: &[(String, PathBuf)],
+    cx: &mut Context<Leon>,
+) -> Div {
     let mut body = col().mx_8().flex_1().min_h_0();
     let Some(w) = d.worker(board) else {
         let text = if board.rows.contains_key(&d.id) {
@@ -401,7 +462,7 @@ pub(super) fn page(d: &Drill, board: &Board, data: &Snapshot, cx: &mut Context<L
         .flex_none()
         .h(px(38.))
         .justify_between()
-        .child(label("STOPS   /   NEWEST FIRST", MUTED))
+        .child(label("STOPS   /   UTC ↓", MUTED))
         .child(button(
             "latest",
             "FOLLOW LATEST",
@@ -424,7 +485,14 @@ pub(super) fn page(d: &Drill, board: &Board, data: &Snapshot, cx: &mut Context<L
         .iter()
         .rev()
         .map(|&s| {
-            let (_, status) = s.detail(data, now);
+            let time = chrono::DateTime::from_timestamp(s.time(), 0)
+                .map(|t| t.format("%H:%M:%S").to_string())
+                .unwrap_or_else(|| "—".into());
+            let status = match s {
+                Step::Record(e) => format!("{time}  /  {}", e.repo),
+                Step::Tool(t, _) => format!("{time}  /  {}", t.tools.names()),
+                Step::Context(t) => format!("{time}  /  {}", t.repo),
+            };
             (Key::of(s), s.caption(), status, s.problem())
         })
         .chain([
@@ -511,7 +579,8 @@ pub(super) fn page(d: &Drill, board: &Board, data: &Snapshot, cx: &mut Context<L
                 .min_h_0()
                 .flex_1()
                 .p_5()
-                .child(ticket(w, &focus, picked, data, now, cx).flex_none()),
+                .child(ticket(w, &focus, picked, data, now, cx).flex_none())
+                .children(checks.panel(w, picked, data, paths, cx)),
         );
     body.child(
         row()

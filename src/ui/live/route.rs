@@ -12,14 +12,14 @@ pub(super) const STOCK: u32 = 0xf7f3e8;
 pub(super) enum Step<'a> {
     Record(&'a Event),
     Tool(Sample, bool),
-    Context(i64, &'a str, &'a str),
+    Context(&'a Tip),
 }
 impl Step<'_> {
     pub(super) fn time(self) -> i64 {
         match self {
             Self::Record(e) => e.at.timestamp(),
             Self::Tool(sample, _) => sample.last,
-            Self::Context(t, ..) => t,
+            Self::Context(t) => t.at,
         }
     }
     pub(super) fn caption(self) -> &'static str {
@@ -37,17 +37,20 @@ impl Step<'_> {
                 "traced" => "Commit link",
                 _ => e.name(),
             },
-            Self::Tool(Sample { name: tool, .. }, false) => match tool {
-                "Compiling" => "Compiler seen",
-                "Checking code" => "Clippy seen",
-                "Formatting" => "Rustfmt seen",
-                "Running Cargo" => "Cargo seen",
-                "Running Sykli" => "Sykli seen",
+            Self::Tool(sample, false) => match sample.tools.action() {
+                "Linting Rust" => "Rust lint",
+                "Formatting Rust" => "Rust format",
+                "Compiling Rust" => "Rust compile",
+                "Cargo active" => "Cargo seen",
+                "Sykli active" => "Sykli seen",
                 other => other,
             },
-            Self::Tool(sample, true) => sample.name,
-            Self::Context(..) => "In scope",
+            Self::Tool(sample, true) => sample.tools.action(),
+            Self::Context(..) => "Checkout tip",
         }
+    }
+    pub(super) fn passed(self) -> bool {
+        matches!(self, Self::Record(e) if matches!(e.status.as_str(), "passed" | "fine"))
     }
     pub(super) fn problem(self) -> bool {
         matches!(self,Self::Record(e) if e.problem())
@@ -66,13 +69,21 @@ impl Step<'_> {
                 };
                 (text, format!("{}  /  {age}", e.repo))
             }
-            Self::Tool(sample, true) => (sample.name.into(), "Running now".into()),
-            Self::Tool(sample, false) => {
-                (format!("Last: {}", sample.name), format!("Last seen {age}"))
+            Self::Tool(sample, live) => {
+                let action = sample.tools.action();
+                let tools = sample.tools.names();
+                if live {
+                    (action.into(), format!("Now  /  {tools}"))
+                } else {
+                    (
+                        self.caption().into(),
+                        format!("Last seen {age}  /  {tools}"),
+                    )
+                }
             }
-            Self::Context(_, repo, subject) => (
-                format!("In scope: {subject}"),
-                format!("{repo} commit  /  {age}"),
+            Self::Context(t) => (
+                format!("In scope: {}", t.subject),
+                format!("{} commit  /  {age}", t.repo),
             ),
         }
     }
@@ -96,12 +107,12 @@ pub(super) fn steps<'a>(w: &'a Worker, id: &str, data: &'a Snapshot) -> Vec<Step
         .map(Step::Record)
         .collect();
     if events.is_empty()
-        && let Some((at, repo, subject)) = &w.nearby
-        && *at >= w.task_since
+        && let Some(tip) = &w.nearby
+        && tip.at >= w.task_since
         && w.running.is_none()
-        && w.samples.last().is_none_or(|s| s.last <= *at)
+        && w.samples.last().is_none_or(|s| s.last <= tip.at)
     {
-        stops.push(Step::Context(*at, repo, subject));
+        stops.push(Step::Context(tip));
     }
     stops.extend(events.into_iter().rev());
     stops.sort_by_key(|s| (matches!(s, Step::Tool(_, true)), s.time()));
@@ -285,13 +296,15 @@ fn track(
     if recent.is_empty() {
         stops.push((0.90, "No step yet", false, false));
     }
+    let last_index = stops.len() - 1;
+    let passed: Vec<_> = recent.iter().map(|s| s.passed()).collect();
     let marks = stops.clone();
     let number = w.line_no;
     let line = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let width = f32::from(bounds.size.width);
-            let at = |x: f32| bounds.origin + point(px(width * x), px(13.));
+            let at = |x: f32| bounds.origin + point(px(width * x), px(17.));
             for (i, pair) in marks.windows(2).enumerate() {
                 let (a, b) = (pair[0], pair[1]);
                 let dashed = !a.2 || !b.2 || (i == 1 && omitted);
@@ -341,34 +354,45 @@ fn track(
                         .corner_radii(px(radius)),
                     )
                 };
+                let pass = i >= 2 && passed.get(i - 2) == Some(&true);
                 let r = if last && known {
-                    13.
-                } else if problem {
-                    10.
+                    14.
+                } else if problem || pass {
+                    12.
                 } else {
                     9.
                 };
-                disc(r, c);
-                disc(r - 4., STOCK);
-                if problem {
-                    let mut cross = PathBuilder::stroke(px(2.5));
-                    for dy in [4., -4.] {
-                        let delta = point(px(4.), px(dy));
-                        cross.move_to(center - delta);
-                        cross.line_to(center + delta);
+                disc(r + 2., STOCK);
+                if problem || pass {
+                    disc(r, if pass { TEAL } else { RED });
+                    let mut glyph = PathBuilder::stroke(px(3.));
+                    let p = |x, y| center + point(px(x), px(y));
+                    if pass {
+                        glyph.move_to(p(-6., 0.));
+                        glyph.line_to(p(-1., 5.));
+                        glyph.line_to(p(6., -5.));
+                    } else {
+                        for dy in [5., -5.] {
+                            glyph.move_to(p(-5., -dy));
+                            glyph.line_to(p(5., dy));
+                        }
                     }
-                    if let Ok(p) = cross.build() {
-                        window.paint_path(p, rgb(RED));
+                    if let Ok(path) = glyph.build() {
+                        window.paint_path(path, rgb(STOCK));
                     }
-                } else if known && last {
-                    disc(6., c);
+                } else {
+                    disc(r, c);
+                    disc(r - 4., STOCK);
+                    if known && last {
+                        disc(6., c);
+                    }
                 }
             }
         },
     )
     .absolute()
     .size_full();
-    let mut rail = div().relative().h(px(43.)).flex_none().child(line);
+    let mut rail = div().relative().h(px(58.)).flex_none().child(line);
     for (index, (x, word, known, problem)) in stops.into_iter().enumerate() {
         let key = match index {
             0 => detail::Key::Start,
@@ -378,6 +402,7 @@ fn track(
                 .map_or(detail::Key::Latest, |s| detail::Key::of(*s)),
         };
         let active = selected == Some(&key);
+        let latest = index == last_index && known;
         let drill = Drill::new(id, w, key);
         let text = if omitted && x == 0.25 {
             format!("{word} …")
@@ -391,7 +416,7 @@ fn track(
                 .w(relative(0.14))
                 .top_0()
                 .h_full()
-                .pt(px(27.))
+                .pt(px(34.))
                 .id((SharedString::from(id.to_string()), index))
                 .cursor_pointer()
                 .hover(|s| s.border_b_2().border_color(rgb(color)))
@@ -403,7 +428,7 @@ fn track(
                 .child(
                     label(
                         text,
-                        if active {
+                        if active || (latest && selected.is_none()) {
                             STOCK
                         } else if problem {
                             RUST
@@ -413,8 +438,19 @@ fn track(
                             MUTED
                         },
                     )
+                    .text_size(px(13.))
+                    .line_height(px(21.))
                     .when(active, |s| s.bg(rgb(INK)))
-                    .font_weight(FontWeight::MEDIUM),
+                    .when(latest && selected.is_none(), |s| {
+                        s.bg(rgb(if problem {
+                            RUST
+                        } else if recent.last().is_some_and(|s| s.passed()) {
+                            TEAL
+                        } else {
+                            color
+                        }))
+                    })
+                    .font_weight(FontWeight::SEMIBOLD),
                 ),
         );
     }
@@ -432,7 +468,7 @@ pub(super) fn headings() -> Div {
         .child(div().w(relative(0.47)).child(label("TASK", STOCK)))
         .child(label("LATEST STEP", STOCK))
         .child(div().flex_1())
-        .child(label("SELECT A STOP   ↓", STOCK))
+        .child(label("CLICK A STOP   ↓", STOCK))
 }
 
 pub(super) fn color(w: &Worker) -> u32 {
@@ -532,7 +568,7 @@ pub(super) fn lane(
                         .pr_6()
                         .gap_1()
                         .child(text(w.task.clone()))
-                        .child(label(w.place.clone(), MUTED)),
+                        .child(label(w.place.clone(), MUTED).text_size(px(12.))),
                 )
                 .child(
                     col()
@@ -540,7 +576,7 @@ pub(super) fn lane(
                         .min_w_0()
                         .gap_1()
                         .child(text(step).text_color(rgb(accent)))
-                        .child(label(status, MUTED)),
+                        .child(label(status, MUTED).text_size(px(12.))),
                 )
                 .child(title("↗").text_size(px(24.)).text_color(rgb(color))),
         )

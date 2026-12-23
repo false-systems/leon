@@ -72,6 +72,7 @@ impl Tab {
 struct Leon<F = FocusHandle> {
     board: Option<live::Board>,
     drill: Option<live::Drill>,
+    checks: live::Checks,
     brief: briefing::State,
     library: Library,
     map: bool,
@@ -1062,6 +1063,7 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     let view = Leon {
                         board: None,
                         drill: None,
+                        checks: Default::default(),
                         brief: Default::default(),
                         library: Library {
                             checkouts: sources.checkouts(),
@@ -1173,6 +1175,7 @@ mod tests {
         Leon {
             board: None,
             drill: None,
+            checks: Default::default(),
             brief: Default::default(),
             library: Default::default(),
             map: false,

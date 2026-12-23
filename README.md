@@ -33,7 +33,9 @@ its task. Without intent Leon falls back to the role, name or branch.
 Read the line from **Start** through the declared task to the latest step.
 It shows up to four recent observations in order, not required stages or
 a percentage. A failed check followed by a passing retry gets two stops.
-A cross marks results worth attention. A dashed section indicates missing
+A tick marks a pass or clean review. A cross marks results worth attention.
+The latest known step has a filled label; black pins the selected stop.
+A dashed section indicates missing
 or omitted steps, or context rather than a session link. An ellipsis after
 the task means the line is showing only recent steps.
 
@@ -48,7 +50,20 @@ Use ← / → to change agents, ↑ / ↓ to select stops, and Enter to follow
 the latest step. Esc or **All agents** returns to the overview.
 
 Leon samples development tools by process name and parent ID, never by
-command arguments. Seeing a tool isn't a result. Only events with this
+command arguments. If Cargo and Clippy are both visible, the stop says
+**Linting Rust** and lists both tools. Cargo alone cannot distinguish
+building from testing. The detail shows the neighboring observations,
+not an inferred exit status.
+
+Select a check to see its tasks, failures first. Leon asks the selected
+checkout for `sykli status --run ID --json` in the background. It keeps
+only task names and states in memory, not logs or commands. Missing or
+mismatched reports leave the breakdown unavailable. A separate **Checkout
+only** section can show the latest check for the exact files of a scoped
+Git tip, including a check before commit. This is checkout context, not
+the result of a sampled process or proof of the agent's work.
+
+Only events with this
 session ID put checks, reviews and commit links on its line. A Git tip
 in a selected, explicitly scoped checkout can appear as **In scope**
 without attribution to the agent. A heartbeat isn't a step. Changing
