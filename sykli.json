@@ -42,6 +42,7 @@
         "src/ui/live/checks.rs",
         "src/ui/live/detail.rs",
         "src/ui/live/git.rs",
+        "src/ui/live/workspace.rs",
         "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
@@ -91,6 +92,7 @@
         "src/ui/live/checks.rs",
         "src/ui/live/detail.rs",
         "src/ui/live/git.rs",
+        "src/ui/live/workspace.rs",
         "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
@@ -138,6 +140,7 @@
         "src/ui/live/checks.rs",
         "src/ui/live/detail.rs",
         "src/ui/live/git.rs",
+        "src/ui/live/workspace.rs",
         "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
@@ -187,6 +190,7 @@
         "src/ui/live/checks.rs",
         "src/ui/live/detail.rs",
         "src/ui/live/git.rs",
+        "src/ui/live/workspace.rs",
         "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"
@@ -236,6 +240,7 @@
         "src/ui/live/checks.rs",
         "src/ui/live/detail.rs",
         "src/ui/live/git.rs",
+        "src/ui/live/workspace.rs",
         "src/ui/live/route.rs",
         "src/ui/reading.rs",
         "tests/native_text.rs"

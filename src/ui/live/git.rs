@@ -304,7 +304,10 @@ fn summary(checkouts: &[Checkout], partial: bool) -> (String, String, Option<&st
 }
 
 pub(super) fn strip(w: &Worker) -> Div {
-    let (location, state, commit) = summary(&w.git, w.git_partial);
+    let (mut location, state, commit) = summary(&w.git, w.git_partial);
+    if w.no_repo_declared() && !w.git_partial {
+        location = "No repo declared".into();
+    }
     let clean = !w.git_partial && w.git.iter().all(|c| c.state() == State::Clean);
     row()
         .gap(px(6.))
@@ -588,7 +591,7 @@ mod tests {
             &json!({"coverage":{"status":"available"},"sessions":[a,workspace]}),
             false,
         );
-        b.scoped_tips("demo", &main).unwrap();
+        b.scoped_tips("demo", &main, false).unwrap();
         assert_eq!(b.rows["a"].git.len(), 1);
         let head = crate::tests::fixture_git(&linked)
             .args(["rev-parse", "HEAD"])
@@ -627,6 +630,15 @@ mod tests {
                 .any(|g| g.description().contains("main · No file changes"))
         );
         let common = crate::local::git_dir(&main).unwrap();
+        let mut follow = Board::default();
+        follow.ingest(
+            "Workspace",
+            &json!({"coverage":{"status":"available"},"sessions":[workspace]}),
+            false,
+        );
+        follow.follow(&dir, &[]);
+        assert_eq!(follow.rows["b"].git.len(), 2);
+        assert!(follow.gaps.is_empty(), "{:?}", follow.gaps);
         git(&linked, &["config", "filter.example.clean", "cat"]);
         let filtered = Status::read(&linked, &common);
         git(&linked, &["config", "--unset", "filter.example.clean"]);

@@ -3,6 +3,7 @@ use super::*;
 mod checks;
 mod detail;
 mod git;
+mod workspace;
 pub(super) use checks::Checks;
 mod route;
 pub(super) use detail::Drill;
@@ -12,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct Board {
+    extra: Snapshot,
+    pub(super) combined: std::cell::OnceCell<Snapshot>,
     rows: BTreeMap<String, Worker>,
     gaps: BTreeSet<String>,
     // Missing during an incomplete scan is not evidence that a session ended.
@@ -105,6 +108,10 @@ fn line(s: &str) -> String {
 }
 
 impl Worker {
+    fn no_repo_declared(&self) -> bool {
+        self.source == "Workspace" && self.scope.is_empty() && self.git.is_empty()
+    }
+
     // Toimija stamps the marker when declaring intent. Only consult it on
     // a task change; ordinary heartbeats aren't steps.
     fn change_time(&self, since: i64, now: i64) -> i64 {
@@ -330,7 +337,7 @@ impl Board {
         }
     }
 
-    pub(super) fn read(paths: &[(String, PathBuf)]) -> Self {
+    pub(super) fn read(paths: &[(String, PathBuf)], workspace: Option<&Path>) -> Self {
         let mut board = Self::default();
         let outside = ("Workspace".to_owned(), PathBuf::from("/"));
         for (repo, path) in std::iter::once(&outside).chain(paths) {
@@ -358,7 +365,7 @@ impl Board {
             .any(|w| w.checkout.is_some() || !w.roots.is_empty())
         {
             for (repo, path) in paths {
-                if board.scoped_tips(repo, path).is_none() {
+                if board.scoped_tips(repo, path, false).is_none() {
                     // We cannot know which scoped paths a missing clone would
                     // have matched. Don't summarize the others as a full set.
                     for worker in board.rows.values_mut() {
@@ -369,6 +376,9 @@ impl Board {
                         .insert(format!("{repo}: checkout activity incomplete"));
                 }
             }
+        }
+        if let Some(root) = workspace {
+            board.follow(root, paths);
         }
         if !board.rows.is_empty() {
             match std::process::Command::new("/bin/ps")
@@ -432,7 +442,8 @@ impl Board {
 
     // A folder declaration isn't authorship. Read only commits in the
     // configured clone. Only Git's worktree list supplies status paths.
-    fn scoped_tips(&mut self, repo: &str, path: &Path) -> Option<()> {
+    fn scoped_tips(&mut self, repo: &str, path: &Path, temporary: bool) -> Option<()> {
+        let eligible = |w: &Worker| !temporary || w.follows(path);
         let out = crate::local::local("git", path)
             .args(["worktree", "list", "--porcelain", "-z"])
             .output()
@@ -445,11 +456,9 @@ impl Board {
             if let Some(raw) = field.strip_prefix(b"worktree ") {
                 let dir = PathBuf::from(std::str::from_utf8(raw).ok()?);
                 let mut status = None;
-                for worker in self
-                    .rows
-                    .values_mut()
-                    .filter(|w| w.checkout.as_ref() == Some(&dir) || w.roots.contains(&dir))
-                {
+                for worker in self.rows.values_mut().filter(|w| {
+                    eligible(w) && (w.checkout.as_ref() == Some(&dir) || w.roots.contains(&dir))
+                }) {
                     let checkout =
                         status.get_or_insert_with(|| git::Checkout::read(repo, &dir, &common));
                     worker.git.push(checkout.clone());
@@ -457,7 +466,10 @@ impl Board {
                 root = Some(dir);
             } else if let Some(hash) = field.strip_prefix(b"HEAD ")
                 && let Some(dir) = root.take()
-                && self.rows.values().any(|w| w.roots.contains(&dir))
+                && self
+                    .rows
+                    .values()
+                    .any(|w| eligible(w) && w.roots.contains(&dir))
                 && matches!(hash.len(), 40 | 64)
                 && hash.iter().all(u8::is_ascii_hexdigit)
                 && hash.iter().any(|b| *b != b'0')
@@ -494,7 +506,8 @@ impl Board {
             let at = fields.next()?.parse().ok()?;
             let subject: String = fields.next()?.chars().take(120).collect();
             for worker in self.rows.values_mut() {
-                if at >= worker.started
+                if eligible(worker)
+                    && at >= worker.started
                     && dirs.iter().any(|p| worker.roots.contains(p))
                     && worker.nearby.as_ref().is_none_or(|t| at > t.at)
                 {
@@ -522,11 +535,12 @@ impl Leon {
         let Some(board) = &self.board else {
             return page.child(div().mx_8().child(title("Reading open sessions…")));
         };
+        let data = board.live_data(&self.data);
         if let Some(drill) = &self.drill {
             return page.child(detail::page(
                 drill,
                 board,
-                &self.data,
+                data,
                 &mut self.checks,
                 &self.library.checkouts,
                 cx,
@@ -550,7 +564,7 @@ impl Leon {
         }
         let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
         for (id, w) in board.ordered() {
-            list = list.child(route::lane(w, id, &self.data, now, cx, None));
+            list = list.child(route::lane(w, id, data, now, cx, None));
         }
         for gap in &board.gaps {
             list = list.child(div().py_2().child(label(gap.clone(), RUST)));

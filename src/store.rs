@@ -34,7 +34,7 @@ impl Snapshot {
         self.gaps.push(format!("{repo}: {msg}"));
     }
 
-    fn scan(&mut self, repo: &str, root: &Path, machine: bool) {
+    pub(crate) fn scan(&mut self, repo: &str, root: &Path, machine: bool) {
         self.repos.push(repo.into());
         let before = self.gaps.len();
         crate::raw::scan(&mut self.events, &mut self.gaps, repo, root, machine);
@@ -43,7 +43,15 @@ impl Snapshot {
         }
     }
 
-    fn load_titles(&mut self) {
+    pub(crate) fn sort_events(&mut self) {
+        self.events.sort_by(|a, b| {
+            b.at.cmp(&a.at)
+                .then(a.repo.cmp(&b.repo))
+                .then(a.id.cmp(&b.id))
+        });
+    }
+
+    pub(crate) fn load_titles(&mut self) {
         let path = |name| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -183,11 +191,7 @@ impl Sources {
         }
         snapshot.scan("Ohjaa home", &self.knowledge, true);
         snapshot.load_titles();
-        snapshot.events.sort_by(|a, b| {
-            b.at.cmp(&a.at)
-                .then(a.repo.cmp(&b.repo))
-                .then(a.id.cmp(&b.id))
-        });
+        snapshot.sort_events();
         snapshot
     }
 }

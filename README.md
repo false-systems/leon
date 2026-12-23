@@ -30,6 +30,22 @@ It can't see unwrapped agents. An open session can be idle.
 Use `toimija intent "Fix the failing login test"` inside a session to update
 its task. A role, name or branch can identify the session, not the goal.
 
+**Follow workspace repos (optional).** Put an absolute directory as a
+JSON string, for example `"/Users/me/projects"`, in
+`~/Library/Application Support/Leon/workspace.json` and reopen Leon without
+arguments. In a Toimija session launched in that directory, use
+`toimija intent "Fix the login test" --scope client`. **Now** follows
+that direct child repo while the session is confirmed open. Name the repo
+root explicitly; `.`, subpaths, symlinks and linked worktrees alone don't
+select a new repo. Name a linked checkout as an additional scope to see
+its Git status. Leon doesn't search the folder for other repos.
+
+Extra repos contribute Git context and events carrying the matching
+session ID. These records are live only: no SQLite history, **Open record**,
+task breakdown command, briefing or `--check` coverage. Closing the session
+removes its extra sources on the next poll. The normal checkout list is
+unchanged. Remove `workspace.json` and restart to turn this off.
+
 **Git** under the task shows the current repository, branch and working
 tree status on this Mac. If just one checkout has changes, the board
 names that branch. The eight-character ID next to a branch is its current

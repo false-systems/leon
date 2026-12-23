@@ -265,6 +265,9 @@ impl<F> Leon<F> {
             self.brief.open_row = None;
         }
         self.data = data;
+        if let Some(board) = &mut self.board {
+            board.combined.take();
+        }
         if self
             .repo
             .as_ref()
@@ -1055,7 +1058,12 @@ impl Render for Leon {
     }
 }
 
-pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
+pub fn open(
+    data: Snapshot,
+    sources: Sources,
+    mut db: rusqlite::Connection,
+    workspace: Option<std::path::PathBuf>,
+) {
     Application::new().run(move |cx| {
         crate::fonts::load(cx.text_system());
         let bounds = Bounds::centered(None, size(px(1360.), px(830.)), cx);
@@ -1104,9 +1112,12 @@ pub fn open(data: Snapshot, sources: Sources, mut db: rusqlite::Connection) {
                     cx.spawn(async move |weak, cx| {
                         loop {
                             let paths = paths.clone();
+                            let workspace = workspace.clone();
                             let mut board = cx
                                 .background_executor()
-                                .spawn(async move { live::Board::read(&paths) })
+                                .spawn(
+                                    async move { live::Board::read(&paths, workspace.as_deref()) },
+                                )
                                 .await;
                             if weak
                                 .update(cx, |v: &mut Leon, cx| {

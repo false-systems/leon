@@ -31,7 +31,15 @@ fn run() -> Result<i32> {
         }
     }
     let dir = store::private_dir()?;
+    let mut workspace: Option<PathBuf> = None;
     if paths.is_empty() {
+        if !check {
+            match std::fs::read(dir.join("workspace.json")) {
+                Ok(bytes) => workspace = Some(serde_json::from_slice(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         let config = dir.join("checkouts.json");
         match std::fs::read(config) {
             Ok(bytes) => paths = serde_json::from_slice(&bytes)?,
@@ -55,7 +63,7 @@ fn run() -> Result<i32> {
     if check {
         return Ok(report(&snapshot));
     }
-    ui::open(snapshot, sources, db);
+    ui::open(snapshot, sources, db, workspace);
     Ok(0)
 }
 

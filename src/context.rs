@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 pub struct Subjects(BTreeMap<String, BTreeMap<String, String>>);
 
 impl Subjects {
+    pub fn extend(&mut self, other: &Self) {
+        self.0.extend(other.0.clone());
+    }
+
     pub fn read(checkouts: &[(String, PathBuf)], events: &[Event]) -> Self {
         let mut subjects = Self::default();
         for (repo, path) in checkouts {

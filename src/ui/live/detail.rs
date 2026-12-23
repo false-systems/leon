@@ -71,15 +71,18 @@ impl Drill {
 impl<F> Leon<F> {
     pub(in crate::ui) fn live_text(&self) -> Option<String> {
         let board = self.board.as_ref()?;
+        let data = board.live_data(&self.data);
         let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
         let agent = |w: &Worker, id: &str| {
-            let mut text = format!("{} · {}", w.agent, task_row(w, id, &self.data));
+            let mut text = format!("{} · {}", w.agent, task_row(w, id, data));
             if !w.declared && w.task != "No task declared" {
                 text.push_str(&format!("\nSession: {}", w.task));
             }
             if w.git_partial {
                 text.push('\n');
                 text.push_str(git::PARTIAL);
+            } else if w.no_repo_declared() {
+                text.push_str("\nNo repo declared");
             }
             for checkout in git::ordered(&w.git) {
                 text.push_str(&format!("\nGit now (in scope): {}", checkout.description()));
@@ -89,12 +92,12 @@ impl<F> Leon<F> {
         let mut lines = Vec::new();
         if let Some(d) = &self.drill {
             let w = d.worker(board)?;
-            let steps = route::steps(w, &d.id, &self.data);
+            let steps = route::steps(w, &d.id, data);
             let (focus, picked) = d.resolve(&steps);
             if picked.is_none() && !matches!(focus.key, Key::Task | Key::Start | Key::Latest) {
                 return None;
             }
-            let (source, headline, note) = ticket_text(w, &focus, picked, &self.data, now, &steps);
+            let (source, headline, note) = ticket_text(w, &focus, picked, data, now, &steps);
             lines.push(agent(w, &d.id));
             lines.push(source);
             if focus.key != Key::Task {
@@ -123,8 +126,8 @@ impl<F> Leon<F> {
             }
         } else {
             for (id, w) in board.ordered() {
-                let steps = route::steps(w, id, &self.data);
-                let (step, status) = route::progress(&steps, &self.data, now);
+                let steps = route::steps(w, id, data);
+                let (step, status) = route::progress(&steps, data, now);
                 lines.push(format!("{}\n{} · {step}", agent(w, id), w.state));
                 if !status.is_empty() {
                     lines.push(status);
@@ -171,7 +174,7 @@ impl<F> Leon<F> {
                 let Some(w) = d.worker(board) else {
                     return false;
                 };
-                let steps = route::steps(w, &d.id, &self.data);
+                let steps = route::steps(w, &d.id, board.live_data(&self.data));
                 let keys: Vec<_> = steps
                     .iter()
                     .rev()
@@ -393,6 +396,11 @@ fn ticket_text(
             task_row(w, &focus.id, data),
             task_progress(steps, data),
         ),
+        Key::Latest if w.no_repo_declared() && w.state=="Open" => (
+            "WORKSPACE SESSION".into(),
+            "No repo declared".into(),
+            "In this session, name the task and repo with toimija intent \"Describe the task\" --scope repo-name.".into(),
+        ),
         Key::Latest => (
             "SESSION ACTIVITY".into(),
             "No step reported".into(),
@@ -484,6 +492,7 @@ fn ticket_text(
 
 fn ticket(
     w: &Worker,
+    board: &Board,
     focus: &Drill,
     step: Option<Step<'_>>,
     text: (String, String, String),
@@ -520,7 +529,11 @@ fn ticket(
         .when(!note.is_empty(), |b| {
             b.child(div().text_size(px(16.)).line_height(px(22.)).child(note))
         });
-    if let Some(Step::Record(_)) = step {
+    if let Some(Step::Record(e)) = step
+        && board.extra.repos.contains(&e.repo)
+    {
+        body = body.child(label("LIVE ONLY   /   Not saved to history", MUTED));
+    } else if let Some(Step::Record(_)) = step {
         let target = focus.clone();
         body = body.child(row().child(button(
             "event-link",
@@ -750,6 +763,7 @@ pub(super) fn page(
                 .child(
                     ticket(
                         w,
+                        board,
                         &focus,
                         picked,
                         ticket_text(w, &focus, picked, data, now, &steps),
@@ -871,6 +885,19 @@ mod tests {
             {"id":"a","started_at":100,"agent":["codex"],"intent":"Fix tests","pid_check":"alive","liveness":"active"},
             {"id":"b","started_at":90,"agent":["codex"],"intent":"Other work","pid_check":"alive","liveness":"active"}]}),false);
         board
+    }
+
+    #[test]
+    fn workspace_with_no_task_or_scope_explains_the_gap() {
+        let mut v = crate::ui::tests::view();
+        v.switch(Tab::Live);
+        let mut b = Board::default();
+        b.ingest("Workspace",&json!({"coverage":{"status":"available"},"sessions":[
+            {"id":"no-scope","started_at":100,"agent":["vibe"],"worktree":"/work","pid_check":"alive","liveness":"active"}]}),false);
+        v.board = Some(b);
+        assert!(v.copy_text().unwrap().contains("No repo declared"));
+        v.route_key("enter");
+        assert!(v.copy_text().unwrap().contains("--scope"));
     }
 
     #[test]
