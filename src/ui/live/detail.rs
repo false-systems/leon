@@ -758,7 +758,7 @@ pub(super) fn page(
                     .flex_none(),
                 )
                 .children(checks.panel(w, picked, data, paths, cx))
-                .children(git::panel(w)),
+                .children(git::panel(w, cx)),
         );
     body.child(
         row()

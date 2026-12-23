@@ -32,7 +32,12 @@ its task. A role, name or branch can identify the session, not the goal.
 
 **Git** under the task shows the current repository, branch and working
 tree status on this Mac. If just one checkout has changes, the board
-names that branch. Open the agent for **Git now** to see staged changes,
+names that branch. The eight-character ID next to a branch is its current
+commit. With several possible branches, open the agent to see each ID
+separately. **Copy ID** copies the full hash. A new branch without a
+first commit shows **No commits yet** in the details.
+
+Open the agent for **Git now** to see staged changes,
 unstaged changes and untracked files, followed by any known difference
 from upstream. Conflicts and changed checkouts come first. Several
 checkouts can belong to one repo. Changes are local
@@ -47,7 +52,7 @@ Ahead/behind compares with the locally known upstream when available;
 **No file changes** describes the outer working tree, not whether anything was
 pushed. Submodule commits are checked, not files inside submodules.
 Leon skips status if external Git clean or process filters are configured.
-Missing status is unavailable or partial. Only the summary and branch
+Missing status is unavailable or partial. Only the summary, branch and commit ID
 are kept in memory and included in copied details, never filenames or diffs.
 
 Read the line from **Start** through the declared task to the latest step.

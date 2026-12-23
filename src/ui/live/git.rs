@@ -12,6 +12,7 @@ pub(super) struct Checkout {
 #[derive(Clone)]
 struct Status {
     branch: String,
+    commit: Option<String>,
     changes: Vec<&'static str>,
     tracking: String,
 }
@@ -114,12 +115,17 @@ impl Status {
             } else if let Some(ab) = line.strip_prefix("# branch.ab +") {
                 let (ahead, behind) = ab.split_once(" -")?;
                 let (ahead, behind) = (ahead.parse::<usize>().ok()?, behind.parse::<usize>().ok()?);
-                tracking = match (ahead, behind) {
-                    (0, 0) => String::new(),
-                    (a, 0) => format!("{a} ahead"),
-                    (0, b) => format!("{b} behind"),
-                    (a, b) => format!("{a} ahead · {b} behind"),
-                };
+                tracking = [(ahead, "ahead"), (behind, "behind")]
+                    .into_iter()
+                    .filter(|(count, _)| *count != 0)
+                    .map(|(count, way)| {
+                        format!(
+                            "{count} {} {way}",
+                            if count == 1 { "commit" } else { "commits" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
             } else {
                 match line.as_bytes() {
                     [b'1' | b'2', b' ', x, y, b' ', ..] => {
@@ -133,10 +139,13 @@ impl Status {
                 }
             }
         }
-        let branch = match (branch?, oid?) {
-            ("(detached)", hash) => format!("detached {}", crate::event::short(hash)),
-            (name, "(initial)") => format!("{name} (unborn)"),
-            (name, _) => name.into(),
+        let branch = branch?;
+        let commit = match oid? {
+            "(initial)" if branch != "(detached)" => None,
+            hash if crate::raw::digest(hash) && hash.bytes().any(|b| b != b'0') => {
+                Some(hash.to_owned())
+            }
+            _ => return None,
         };
         let changes = [
             (conflict, "conflicts"),
@@ -148,7 +157,12 @@ impl Status {
         .filter_map(|(present, label)| present.then_some(label))
         .collect();
         Some(Self {
-            branch,
+            branch: if branch == "(detached)" {
+                "detached".into()
+            } else {
+                branch.to_owned()
+            },
+            commit,
             changes,
             tracking,
         })
@@ -167,6 +181,10 @@ impl Checkout {
             Some(s) => format!("{} / {}", self.repo, s.branch),
             None => self.repo.clone(),
         }
+    }
+
+    fn commit(&self) -> Option<&str> {
+        self.status.as_ref()?.commit.as_deref()
     }
 
     fn state(&self) -> State {
@@ -203,14 +221,19 @@ impl Checkout {
             parts.push(if s.tracking == "tracking unknown" {
                 "Upstream comparison unavailable".into()
             } else {
-                format!("Commits vs upstream: {}", s.tracking)
+                format!("Compared with upstream: {}", s.tracking)
             });
         }
         parts.join(" · ")
     }
 
     pub(super) fn description(&self) -> String {
-        format!("{} · {}", self.location(), self.explanation())
+        let mut text = format!("{} · {}", self.location(), self.explanation());
+        if let Some(s) = &self.status {
+            text.push_str(" · ");
+            text.push_str(s.commit.as_deref().unwrap_or("No commits yet"));
+        }
+        text
     }
 }
 
@@ -229,7 +252,7 @@ pub(super) fn ordered(checkouts: &[Checkout]) -> Vec<&Checkout> {
     list
 }
 
-fn summary(checkouts: &[Checkout], partial: bool) -> (String, String) {
+fn summary(checkouts: &[Checkout], partial: bool) -> (String, String, Option<&str>) {
     let list = ordered(checkouts);
     let Some(first) = list.first() else {
         return (
@@ -240,6 +263,7 @@ fn summary(checkouts: &[Checkout], partial: bool) -> (String, String) {
             }
             .into(),
             String::new(),
+            None,
         );
     };
     let conflict = first.state() == State::Conflict;
@@ -248,7 +272,8 @@ fn summary(checkouts: &[Checkout], partial: bool) -> (String, String) {
         .take_while(|c| c.state() <= State::Changed)
         .count();
     let incomplete = partial || list.iter().any(|c| c.state() == State::Unknown);
-    let location = if list.len() == 1 || changed == 1 {
+    let single = list.len() == 1 || changed == 1;
+    let location = if single {
         first.location()
     } else {
         let relevant = if changed > 0 {
@@ -275,23 +300,31 @@ fn summary(checkouts: &[Checkout], partial: bool) -> (String, String) {
         (_, _, _) if list.len() == 1 => "Uncommitted changes".into(),
         _ => format!("{changed} of {} checkouts changed", list.len()),
     };
-    (location, state)
+    (location, state, if single { first.commit() } else { None })
 }
 
 pub(super) fn strip(w: &Worker) -> Div {
-    let (location, state) = summary(&w.git, w.git_partial);
+    let (location, state, commit) = summary(&w.git, w.git_partial);
     let clean = !w.git_partial && w.git.iter().all(|c| c.state() == State::Clean);
     row()
-        .gap_2()
+        .gap(px(6.))
         .min_w_0()
         .child(label("GIT", PAPER).px_1().bg(rgb(INK)).flex_none())
         .child(
             label(location, INK)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .truncate()
                 .min_w_0(),
         )
+        .when_some(commit, |r, hash| {
+            r.child(
+                label(crate::event::short(hash).to_owned(), INK)
+                    .px_1()
+                    .bg(rgb(OCHRE))
+                    .flex_none(),
+            )
+        })
         .when(!state.is_empty(), |r| {
             r.child(
                 row()
@@ -300,7 +333,7 @@ pub(super) fn strip(w: &Worker) -> Div {
                     .child(div().w(px(1.)).h(px(14.)).bg(rgb(RULE)))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(if clean { MUTED } else { RUST }))
                             .child(state),
@@ -309,7 +342,30 @@ pub(super) fn strip(w: &Worker) -> Div {
         })
 }
 
-pub(super) fn panel(w: &Worker) -> Option<Div> {
+fn commit_button(g: &Checkout, i: usize, cx: &mut Context<Leon>) -> Option<Div> {
+    let s = g.status.as_ref()?;
+    let Some(hash) = &s.commit else {
+        return Some(label("No commits yet", MUTED));
+    };
+    let full = hash.clone();
+    Some(
+        div().flex_none().child(
+            row()
+                .id(("copy-commit", i))
+                .cursor_pointer()
+                .px_2()
+                .h(px(26.))
+                .gap_2()
+                .bg(rgb(OCHRE))
+                .hover(|s| s.bg(rgb(RULE)))
+                .child(label(crate::event::short(hash).to_owned(), INK).text_size(px(13.)))
+                .child(label("COPY ID", INK))
+                .on_click(cx.listener(move |v, _, _, cx| v.write_copy(full.clone(), cx))),
+        ),
+    )
+}
+
+pub(super) fn panel(w: &Worker, cx: &mut Context<Leon>) -> Option<Div> {
     (!w.git.is_empty() || w.git_partial).then(|| {
         col()
             .mt_3()
@@ -320,7 +376,7 @@ pub(super) fn panel(w: &Worker) -> Option<Div> {
             .border_color(rgb(INK))
             .child(label("GIT NOW  /  ON THIS MAC", MUTED))
             .when(w.git_partial, |s| s.child(label(PARTIAL, RUST)))
-            .children(ordered(&w.git).into_iter().map(|g| {
+            .children(ordered(&w.git).into_iter().enumerate().map(|(i, g)| {
                 let ink = if g.state() == State::Clean {
                     MUTED
                 } else {
@@ -331,12 +387,21 @@ pub(super) fn panel(w: &Worker) -> Option<Div> {
                     .gap_3()
                     .child(div().w(px(6.)).h(px(19.)).bg(rgb(ink)).flex_none())
                     .child(
-                        col().flex_1().min_w_0().child(title(g.location())).child(
-                            div()
-                                .text_size(px(14.))
-                                .text_color(rgb(ink))
-                                .child(g.explanation()),
-                        ),
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .child(title(g.location()).min_w_0())
+                                    .children(commit_button(g, i, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .text_color(rgb(ink))
+                                    .child(g.explanation()),
+                            ),
                     )
             }))
     })
@@ -350,13 +415,39 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn copy_the_full_current_commit_and_never_invent_one() {
+        let hash = "b8f12039".repeat(5);
+        let report = format!(
+            "# branch.oid {hash}\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +1 -2\n"
+        );
+        let g = Checkout {
+            repo: "demo".into(),
+            status: Status::parse(&report),
+        };
+        let copy = g.description();
+        assert!(copy.contains(&hash), "{copy}");
+        assert!(copy.contains("1 commit ahead") && copy.contains("2 commits behind"));
+        let empty = Checkout {
+            repo: "demo".into(),
+            status: Status::parse("# branch.oid (initial)\n# branch.head main\n"),
+        };
+        assert!(empty.description().contains("No commits yet"));
+        assert!(Status::parse("# branch.oid not-a-commit\n# branch.head main\n").is_none());
+    }
+
+    #[test]
     fn lead_with_the_changed_branch_not_the_first_checkout() {
         let checkout = |branch: &str, changes| Checkout {
             repo: "demo".into(),
             status: Some(Status {
                 branch: branch.into(),
+                commit: Some(if branch == "main" {
+                    "1".repeat(40)
+                } else {
+                    "2".repeat(40)
+                }),
                 changes,
-                tracking: "2 ahead".into(),
+                tracking: "2 commits ahead".into(),
             }),
         };
         let rows = [
@@ -370,19 +461,21 @@ mod tests {
         assert_eq!(summary(&rows[..1], true).1, "Partial status");
         assert_eq!(summary(&rows, true).1, "Changes · partial status");
         assert_eq!(summary(&rows[1..], false).1, "Uncommitted changes");
-        assert!(rows[0].description().contains("2 ahead"));
+        assert!(rows[0].description().contains("2 commits ahead"));
+        assert_eq!(summary(&rows, false).2, rows[1].commit());
+        assert!(summary(&clean, false).2.is_none());
     }
 
     #[test]
     fn conflicts_survive_partial_coverage_and_no_upstream_is_not_a_pass() {
-        let report = "# branch.oid abcdef012345\n# branch.head fix\n# branch.upstream origin/fix\n# branch.ab +3 -2\nu UU N... 1 1 1 1 x x x name\n";
+        let report = "# branch.oid abcdef0123456789abcdef0123456789abcdef01\n# branch.head fix\n# branch.upstream origin/fix\n# branch.ab +3 -2\nu UU N... 1 1 1 1 x x x name\n";
         let g = Checkout {
             repo: "demo".into(),
             status: Status::parse(report),
         };
         assert_eq!(
             g.description(),
-            "demo / fix · Unresolved conflicts · Commits vs upstream: 3 ahead · 2 behind"
+            "demo / fix · Unresolved conflicts · Compared with upstream: 3 commits ahead · 2 commits behind · abcdef0123456789abcdef0123456789abcdef01"
         );
         let unknown = Checkout {
             repo: "other".into(),
@@ -393,10 +486,21 @@ mod tests {
             "Conflicts · partial status"
         );
         assert!(Status::parse("# branch.head main\n").is_none());
-        assert!(Status::parse("# branch.oid abcdef012345\n# branch.head main\n?\n").is_none());
-        let detached =
-            Status::parse("# branch.oid abcdef012345\n# branch.head (detached)\n").unwrap();
-        assert_eq!(detached.branch, "detached abcdef01");
+        assert!(
+            Status::parse(
+                "# branch.oid abcdef0123456789abcdef0123456789abcdef01\n# branch.head main\n?\n"
+            )
+            .is_none()
+        );
+        let detached = Status::parse(
+            "# branch.oid abcdef0123456789abcdef0123456789abcdef01\n# branch.head (detached)\n",
+        )
+        .unwrap();
+        assert_eq!(detached.branch, "detached");
+        assert_eq!(
+            detached.commit.as_deref().map(crate::event::short),
+            Some("abcdef01")
+        );
         assert!(detached.tracking.is_empty());
     }
 
@@ -464,6 +568,10 @@ mod tests {
                 linked.to_str().unwrap(),
             ],
         );
+        git(
+            &linked,
+            &["commit", "--allow-empty", "-qm", "Linked checkout only"],
+        );
         fs::write(linked.join("one"), "first").unwrap();
         git(&linked, &["add", "one"]);
         fs::write(linked.join("one"), "edited").unwrap();
@@ -482,6 +590,15 @@ mod tests {
         );
         b.scoped_tips("demo", &main).unwrap();
         assert_eq!(b.rows["a"].git.len(), 1);
+        let head = crate::tests::fixture_git(&linked)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        assert_eq!(
+            b.rows["a"].git[0].commit(),
+            Some(std::str::from_utf8(&head.stdout).unwrap().trim())
+        );
         let desc = b.rows["a"].git[0].description();
         for expected in [
             "demo",
