@@ -2,13 +2,14 @@
 
 [Back to Leon](../README.md) · [Now](#now) · [Express](#express) · [History](#history) · [Controls](#controls)
 
-A native macOS window onto work recorded by Toimija, Sykli, Vessa and Ohjaa.
+A native Linux and macOS window onto work recorded by Toimija, Sykli, Vessa and Ohjaa.
 Leon reads local events, not conversations. No network, server or background
 service. An event is not a proof or a permission.
 
 ## Open
 
-Use macOS with Git, Xcode and Rust 1.98. From the root of the Leon checkout, for example:
+Use Git and Rust 1.98 with a [Linux desktop](../README.md#linux-setup) or
+macOS with Xcode. From the root of the Leon checkout, for example:
 
 ```sh
 cargo run --locked -- ../toimija ../sykli ../vessa ../ohjaa
@@ -16,16 +17,24 @@ cargo run --locked -- --check ../toimija ../sykli ../vessa ../ohjaa
 ```
 
 Give Git checkout paths. Worktrees of one clone count once. With no arguments
-Leon uses the JSON array of absolute paths in
-`~/Library/Application Support/Leon/checkouts.json` if present, otherwise the
-current directory. Restart to change roots. `--check` reads only event stores.
-The installed app displays **trans LEON express**. Its bundle remains
-`Leon.app` and it uses the same local settings and event index.
+Leon uses the JSON array of absolute paths in `checkouts.json` if present,
+otherwise the current directory. Restart to change roots. `--check` reads
+only event stores and needs no graphical session.
+
+| Local files | Linux | macOS |
+| --- | --- | --- |
+| `checkouts.json` and optional `workspace.json` | `$XDG_CONFIG_HOME/leon` (default `~/.config/leon`) | `~/Library/Application Support/Leon` |
+| `events.sqlite3` | `$XDG_STATE_HOME/leon` (default `~/.local/state/leon`) | `~/Library/Application Support/Leon` |
+
+On Linux the native app uses Wayland when `WAYLAND_DISPLAY` is set and X11
+otherwise. To use X11 instead on a system with XWayland, try
+`env -u WAYLAND_DISPLAY leon .`. Both need Vulkan. The optional Linux report
+is a saved snapshot, independent of the local desktop session.
 
 ## Now
 
 **Now** opens with one row per open Toimija session in the selected
-checkouts or outside repositories on this Mac: agent,
+checkouts or outside repositories on this computer: agent,
 task, latest step. It polls `toimija sessions --json` in the selected
 checkouts and `--outside-repos` for workspace sessions every five seconds.
 It can't see unwrapped agents. An open session can be idle.
@@ -34,9 +43,10 @@ its task. A role, name or branch can identify the session, not the goal.
 
 ### Workspace repos
 
-To follow additional repositories while a session is open, put an absolute directory as a
-JSON string, for example `"/Users/me/projects"`, in
-`~/Library/Application Support/Leon/workspace.json` and reopen Leon without
+To follow additional repositories while a session is open, create the settings
+folder if needed. Put an absolute directory as a JSON string, for example
+`"/home/me/projects"` on Linux or `"/Users/me/projects"` on macOS, in
+`workspace.json` in the settings folder above and reopen Leon without
 arguments. In a Toimija session launched in that directory, use
 `toimija intent "Fix the login test" --scope my-app`. **Now** follows
 that direct child repo while the session is confirmed open. Name the repo
@@ -54,7 +64,7 @@ unchanged. Remove `workspace.json` and restart to turn this off.
 ### Git status
 
 **Git** under the task shows the current repository, branch and working
-tree status on this Mac. If just one checkout has changes, the board
+tree status on this computer. If just one checkout has changes, the board
 names that branch. The eight-character ID next to a branch is its current
 commit. With several possible branches, open the agent to see each ID
 separately. **Copy ID** copies the full hash. A new branch without a
@@ -163,7 +173,7 @@ Titles are read from Toimija's local state (`TOIMIJA_STATE_DIR`, otherwise
 `$XDG_STATE_HOME/toimija` or `~/.local/state/toimija`, under `.toimija/work/`).
 Only IDs are indexed, never titles. A saved Linux report can show the same
 ID on both machines; only the selected machine's results are displayed.
-If that ID is already in the Mac's history, its local title can label the
+If that ID is already in the local history, its local title can label the
 saved row. No copy or sync of local titles. Untagged history is not assigned an ID.
 
 Each checkout also contributes its tip unless a work row already shows it
@@ -172,13 +182,13 @@ separate from the named task. A Git merge naming the same owner and branch
 can also bring in the newest matching merge from another checkout's last three
 commits. This is a shared name, not proof of shared intent or causation.
 
-On this Mac, Check and Review summarize retained events for the exact Git
+On this computer, Check and Review summarize retained events for the exact Git
 tree in that checkout, including checks before commit. These are historical
 results, not current approval. Mixed means outcomes differ; a cached result
 alongside a pass still shows Passed. A dash means no matching record. A
 branch tip with different files can appear in the detail but does not count
 toward the result. A missing session link is not inferred from timing.
-Linux reports never use the Mac's records.
+Linux reports never use local records.
 
 **Done** means the change is in the locally fetched base, not that a larger
 goal is complete. **Stuck** shows a reported blocker. Pending checks are
@@ -210,8 +220,8 @@ columns.
 its live state. The saved briefing shows the reported host and UTC time.
 The report keeps blockers and decisions. Review and approval stops without
 a recorded hold show **Not saved**, never an inferred pass.
-**This Mac** returns to the local reports. No automatic transfer or database
-import. Timeline, Knowledge and the other tabs always describe the Mac.
+**This PC** (Linux) or **This Mac** returns to the local reports. No automatic transfer or database
+import. Timeline, Knowledge and the other tabs always describe this computer.
 See [Linux instructions](../linux/README.md).
 
 ## History
@@ -244,6 +254,8 @@ Ohjaa in `~/.cargo/bin` or on PATH for the current view.
 
 ## Controls
 
+On Linux use **Ctrl** wherever the table shows **⌘**.
+
 | Action | Control |
 |---|---|
 | Copy the board, open stop or selected record | ⌘C |
@@ -264,12 +276,16 @@ sources and incomplete links are reported as gaps. `--check` prints counts,
 with exit 4 on partial coverage, 1 on failure, 2 on usage errors, 0 otherwise.
 
 SQLite mirrors the pinned stores in the private `events.sqlite3` in Leon's
-Application Support folder. This is a rebuildable index, not an archive.
+local data folder (see [Open](#open)). This is a rebuildable index, not an archive.
 It contains local names and identifiers, not transcripts, decision bodies
 or raw payloads. Git titles and Ohjaa list output stay in memory only.
 Nothing is sent anywhere.
 
 ## Build and verify
+
+Keep `--locked` on builds. GPUI 0.2.2 pulls in xattr 0.2.3, which
+uses a Linux constant removed in libc 0.2.190. Recheck Linux builds after
+dependency updates.
 
 Run `sykli run` for formatting, Clippy, tests and a linked native build.
 To exercise the optional installed Sykli reader against a retained run

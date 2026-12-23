@@ -212,7 +212,7 @@ pub(super) fn header(
                 .flex_none()
                 .child(
                     div()
-                        .font_family("Futura")
+                        .font_family(DISPLAY_FACE)
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(40.))
                         .line_height(px(56.))
@@ -221,13 +221,9 @@ pub(super) fn header(
                 .child(
                     row()
                         .justify_between()
-                        .child(label("NOW  /  THIS MAC", MUTED))
+                        .child(label(format!("NOW  /  {LOCAL}"), MUTED))
                         .child(copy_button(
-                            if open {
-                                "COPY DETAILS ⌘C"
-                            } else {
-                                "COPY BOARD ⌘C"
-                            },
+                            if open { "COPY DETAILS" } else { "COPY BOARD" },
                             feedback,
                             cx,
                         ))
@@ -294,8 +290,8 @@ fn plate(w: &Worker, who: String, compact: bool) -> Div {
     let n = w.line_no;
     let ink = color(w);
     let (font, font_size, leading) = match w.agent.chars().count() {
-        0..=6 => ("Futura", 23., 30.),
-        7..=10 => ("Futura", 19., 26.),
+        0..=6 => (DISPLAY_FACE, 23., 30.),
+        7..=10 => (DISPLAY_FACE, 19., 26.),
         _ => ("Geist Mono", 14., 20.),
     };
     let print = canvas(

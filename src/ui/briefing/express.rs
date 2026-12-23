@@ -599,7 +599,7 @@ fn work_row(
                 .gap_1()
                 .child(
                     title(task.text.clone())
-                        .font_family("Futura")
+                        .font_family(DISPLAY_FACE)
                         .font_weight(FontWeight::NORMAL)
                         .text_size(px(26.))
                         .line_height(px(32.))
@@ -729,7 +729,7 @@ fn work_row(
                 detail.push_str(if linux {
                     "\nOn the Linux laptop, check this branch with sykli status."
                 } else {
-                    "\nOn this Mac, check this branch with sykli status."
+                    "\nCheck this branch locally with sykli status."
                 });
             }
             let mut item = row()
@@ -807,9 +807,9 @@ pub(super) fn page(
                 task.also = Some(if linux {
                     if let Some(title) = view.data.titles.get(id) {
                         task.text = title.clone();
-                        "ALSO ON THIS MAC · LOCAL TITLE".into()
+                        format!("ALSO ON {LOCAL} · LOCAL TITLE")
                     } else {
-                        "ALSO ON THIS MAC".into()
+                        format!("ALSO ON {LOCAL}")
                     }
                 } else {
                     format!("ALSO ON {}", laptop.host)
@@ -907,7 +907,7 @@ pub(super) fn page(
                 .child(
                     title("Needs you")
                         .text_size(px(23.))
-                        .font_family("Futura")
+                        .font_family(DISPLAY_FACE)
                         .font_weight(FontWeight::NORMAL),
                 )
                 .child(div().h(px(1.)).bg(rgb(RULE)).flex_1()),
@@ -946,7 +946,7 @@ pub(super) fn page(
                         title(if linux {
                             "Review with ohjaa review on the Linux laptop."
                         } else {
-                            "Review with ohjaa review on this Mac."
+                            "Run ohjaa review locally."
                         })
                         .pb_3(),
                     );

@@ -491,7 +491,6 @@ impl Board {
         let log = crate::local::local("git", path)
             .args([
                 "--no-replace-objects",
-                "--no-lazy-fetch",
                 "log",
                 "--no-walk",
                 "--no-show-signature",

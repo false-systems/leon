@@ -196,11 +196,33 @@ impl Sources {
     }
 }
 
-pub fn private_dir() -> Result<PathBuf> {
+pub fn private_dirs() -> Result<(PathBuf, PathBuf)> {
     let home = std::env::var_os("HOME")
-        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .ok_or("HOME unavailable")?;
-    let path = PathBuf::from(home).join("Library/Application Support/Leon");
+    #[cfg(target_os = "linux")]
+    {
+        let xdg = |var: &str, fallback: &str| {
+            std::env::var_os(var)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(fallback))
+                .join("leon")
+        };
+        Ok((
+            private_dir(xdg("XDG_STATE_HOME", ".local/state"))?,
+            xdg("XDG_CONFIG_HOME", ".config"),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = private_dir(home.join("Library/Application Support/Leon"))?;
+        Ok((dir.clone(), dir))
+    }
+}
+
+fn private_dir(path: PathBuf) -> Result<PathBuf> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

@@ -2,12 +2,12 @@
 
 **Who’s working, on what, and how far did they get?**
 
-Leon is a native macOS app for following coding agents. Each open
+Leon is a native Linux and macOS app for following coding agents. Each open
 [Toimija](https://github.com/false-systems/toimija) session gets a railway line.
 The task is on the left. The latest thing Leon saw is on the right.
 Pick a stop to see the evidence.
 
-[First run](#first-run) · [Field guide](docs/guide.md) · [Linux reports](linux/README.md)
+[First run](#first-run) · [Linux setup](#linux-setup) · [Field guide](docs/guide.md) · [Offline reports](linux/README.md)
 
 ## Two trains at the platform
 
@@ -37,12 +37,12 @@ Codex is fixing profile loading on two laptops. Click **Checks failed**:
 But the last stop is **Review blocked**. That’s where to look next.
 
 Click the agent to follow it again. The line can move while you’re reading
-an earlier stop. **⌘C** copies what you’re looking at.
+an earlier stop. **Ctrl+C** (**⌘C** on Mac) copies what you’re looking at.
 
 ## First run
 
-On a Mac with Git, Xcode and Rust 1.98, point Leon at a local Git checkout.
-Here it watches its own:
+Use Git and Rust 1.98 with Xcode on macOS or the [Linux packages below](#linux-setup).
+Point Leon at a local Git checkout. Here it watches its own:
 
 ```sh
 git clone https://github.com/false-systems/leon.git
@@ -61,6 +61,22 @@ toimija run --intent "Trace how Leon draws a failed check" -- codex
 The intent labels the journey. Give Codex the task in its terminal.
 Leon checks for sessions about every five seconds. To watch more than
 one repo, pass their paths together: `cargo run --locked -- . ../my-app`.
+
+### Linux setup
+
+Run Leon in a **Wayland or X11 desktop** with a working Vulkan driver.
+On Ubuntu 24.04, install the build dependencies before the first run:
+
+```sh
+sudo apt install build-essential pkg-config libsqlite3-dev libssl-dev \
+  libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev libxrandr-dev libvulkan1
+```
+
+For Mesa graphics, also install `mesa-vulkan-drivers`. From the Leon checkout,
+`cargo install --locked --path .` installs the native `leon` command.
+Use `leon --check .` for local event counts without a display.
+The [report tool](linux/README.md) is only for taking a snapshot to another machine.
 
 ## Where the signals come from
 

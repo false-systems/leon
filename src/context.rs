@@ -28,7 +28,6 @@ impl Subjects {
             let Ok(out) = local("git", path)
                 .args([
                     "--no-replace-objects",
-                    "--no-lazy-fetch",
                     "log",
                     "--no-walk",
                     "--ignore-missing",

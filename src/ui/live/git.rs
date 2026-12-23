@@ -79,7 +79,6 @@ impl Status {
             .env_remove("GIT_INDEX_FILE")
             .args([
                 "--no-optional-locks",
-                "--no-lazy-fetch",
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
@@ -377,7 +376,7 @@ pub(super) fn panel(w: &Worker, cx: &mut Context<Leon>) -> Option<Div> {
             .gap_2()
             .border_t_1()
             .border_color(rgb(INK))
-            .child(label("GIT NOW  /  ON THIS MAC", MUTED))
+            .child(label(format!("GIT NOW  /  ON {LOCAL}"), MUTED))
             .when(w.git_partial, |s| s.child(label(PARTIAL, RUST)))
             .children(ordered(&w.git).into_iter().enumerate().map(|(i, g)| {
                 let ink = if g.state() == State::Clean {
