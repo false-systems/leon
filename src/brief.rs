@@ -25,6 +25,25 @@ pub struct Repo {
     pub changes: Vec<Change>,
 }
 
+// Revision 2 owner choice for this local package: retain `partial proof`.
+// Reason-source spelling remains an open owner decision under §9.
+/// Map a branch-proof token to its display reason.
+///
+/// The outer `None` means proof is unavailable (`unknown` or an unrecognized
+/// token). `Some(None)` is `proven`, which has no reason to display.
+pub(crate) fn proof_reason(proof: &str) -> Option<Option<&'static str>> {
+    match proof {
+        "proven" => Some(None),
+        "failed" => Some(Some("checks failed")),
+        "conflict" => Some(Some("check results conflict")),
+        "none" => Some(Some("no proof for this commit")),
+        "pending" => Some(Some("checks pending")),
+        "partial" => Some(Some("partial proof")),
+        "stale" => Some(Some("proof stale")),
+        _ => None,
+    }
+}
+
 pub struct Change {
     pub stamp: String,
     pub id: String,
@@ -286,13 +305,10 @@ impl Brief {
             {
                 reasons.push(format!("{behind} commits behind the fetched base"));
             }
-            match proof {
-                "failed" => reasons.push("checks failed".into()),
-                "conflict" => reasons.push("check results conflict".into()),
-                "none" => reasons.push("no proof for this commit".into()),
-                "pending" => reasons.push("checks pending".into()),
-                "proven" => (),
-                _ => self.warnings.push(format!("{label}: proof unavailable")),
+            match proof_reason(proof) {
+                Some(Some(reason)) => reasons.push(reason.into()),
+                Some(None) => (),
+                None => self.warnings.push(format!("{label}: proof unavailable")),
             }
             if review == "blocking" {
                 reasons.push("blocking review".into());
@@ -463,5 +479,193 @@ mod tests {
         assert_eq!(b.decisions[0].1, "Test rule");
         assert!(b.warnings.iter().any(|w| w.contains("missing proposal")));
         assert!(b.warnings.iter().any(|w| w.contains("missing base")));
+    }
+
+    // WP00-LEON-C1 pin: proof "pending" surfaces as "checks pending" in
+    // proof_reason.
+    #[test]
+    fn proof_pending_surfaces_as_checks_pending() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            ..checkout("aaa")
+        };
+        b.status(
+            &mut repo,
+            &json!({"warnings":[],"branches":[
+                {"current":true,"branch":"topic","commit":"aaa","proof":"pending","review":"none",
+                 "ahead":1,"behind":0,"land":{"approval":"not-needed","needs":{"review":false}}}
+            ]}),
+        );
+        assert_eq!(repo.proof, "pending");
+        assert_eq!(repo.branch, "topic");
+        assert_eq!(repo.ahead, Some(1));
+        assert_eq!(repo.review, "not-needed");
+        assert_eq!(repo.approval, "not-needed");
+        assert!(repo.status_known);
+        assert_eq!(b.blocked, ["demo / topic: checks pending"]);
+        assert!(b.other.is_empty() && b.decisions.is_empty() && b.warnings.is_empty());
+    }
+
+    #[test]
+    fn unrecognized_proof_token_is_a_visible_warning() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            ..checkout("aaa")
+        };
+        // Branch `passed` is not a documented branch-proof token. Unknown
+        // tokens must warn instead of passing silently or inventing a reason.
+        b.status(
+            &mut repo,
+            &json!({"warnings":[],"branches":[
+                {"current":true,"branch":"topic","commit":"aaa","proof":"passed","review":"none",
+                 "ahead":1,"behind":0,"land":{"approval":"not-needed","needs":{"review":false}}}
+            ]}),
+        );
+        assert_eq!(b.warnings, ["demo / topic: proof unavailable"]);
+        assert!(b.blocked.is_empty() && b.other.is_empty() && b.decisions.is_empty());
+        assert!(!repo.status_known);
+        assert_eq!(repo.proof, "passed");
+    }
+
+    #[test]
+    fn proof_token_table_maps_recognized_reasons_and_unknown_warnings() {
+        let read = |token: &str| {
+            let mut b = Brief::default();
+            let mut repo = Repo {
+                name: "demo".into(),
+                ..checkout("aaa")
+            };
+            b.status(
+                &mut repo,
+                &json!({"warnings":[],"branches":[
+                    {"current":true,"branch":"topic","commit":"aaa","proof":token,"review":"none",
+                     "ahead":1,"behind":0,"land":{"approval":"not-needed","needs":{"review":false}}}
+                ]}),
+            );
+            (b, repo)
+        };
+        for (token, reason) in [
+            ("proven", None),
+            ("failed", Some("checks failed")),
+            ("conflict", Some("check results conflict")),
+            ("none", Some("no proof for this commit")),
+            ("pending", Some("checks pending")),
+            ("partial", Some("partial proof")),
+            ("stale", Some("proof stale")),
+        ] {
+            let (b, repo) = read(token);
+            let expected = reason
+                .map(|reason| format!("demo / topic: {reason}"))
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(b.blocked, expected, "{token}");
+            assert!(b.other.is_empty() && b.decisions.is_empty(), "{token}");
+            assert!(b.warnings.is_empty(), "{token}: {:?}", b.warnings);
+            assert!(repo.status_known, "{token}");
+            assert_eq!(repo.proof, token);
+        }
+        for token in ["unknown", "passed", "future-token"] {
+            let (b, repo) = read(token);
+            assert_eq!(b.warnings, ["demo / topic: proof unavailable"], "{token}");
+            assert!(b.blocked.is_empty() && b.other.is_empty() && b.decisions.is_empty());
+            assert!(!repo.status_known, "{token}");
+            assert_eq!(repo.proof, token);
+        }
+    }
+
+    #[test]
+    fn base_absent_or_present_is_ignored_without_losing_readable_rows() {
+        let document = |base: Option<serde_json::Value>| {
+            let mut doc = json!({"warnings":[],"branches":[
+                {"current":true,"branch":"topic","commit":"aaa","proof":"partial","review":"none",
+                 "ahead":1,"behind":0,"land":{"approval":"not-needed","needs":{"review":false}}}
+            ]});
+            if let Some(base) = base {
+                doc["base"] = base;
+            }
+            doc
+        };
+        for base in [None, Some(json!("main"))] {
+            let mut b = Brief::default();
+            let mut repo = Repo {
+                name: "demo".into(),
+                ..checkout("aaa")
+            };
+            b.status(&mut repo, &document(base));
+            assert!(b.warnings.is_empty());
+            assert_eq!(b.blocked, ["demo / topic: partial proof"]);
+            assert!(b.other.is_empty() && b.decisions.is_empty());
+            assert!(repo.status_known);
+            assert_eq!(repo.proof, "partial");
+        }
+    }
+
+    // D-05 direction is ratified for local shadow implementation; the concrete
+    // default/display change still requires independent review and D-15 owner
+    // approval before landing. Partial/stale are advisory reasons, not proof.
+    #[test]
+    fn partial_and_stale_proof_tokens_are_recognized_advisory_reasons() {
+        for (token, reason) in [("partial", "partial proof"), ("stale", "proof stale")] {
+            let mut b = Brief::default();
+            let mut repo = Repo {
+                name: "demo".into(),
+                ..checkout("aaa")
+            };
+            b.status(
+                &mut repo,
+                &json!({"warnings":[],"branches":[
+                    {"current":true,"branch":"topic","commit":"aaa","proof":token,"review":"none",
+                     "ahead":1,"behind":0,"land":{"approval":"not-needed","needs":{"review":false}}}
+                ]}),
+            );
+            assert!(b.warnings.is_empty(), "{token}");
+            assert_eq!(b.blocked, [format!("demo / topic: {reason}")], "{token}");
+            assert!(b.other.is_empty() && b.decisions.is_empty(), "{token}");
+            assert!(repo.status_known, "{token}");
+            assert_eq!(repo.proof, token);
+        }
+    }
+
+    // WP-00/D-05 cross-domain asymmetry (Toimija open decision): this fixture
+    // carries an explicit "base":null, but Leon's Value-based consumer never
+    // reads doc["base"] (distance comes only from ahead/behind, so the null
+    // pair above produces the visible "distance to base unknown" gap). On the
+    // same shape, Toimija's typed SykliStatus decode fails wholesale (per
+    // adversarial review); aligning that decode with Leon's lenient
+    // field-ignoring read remains an open Toimija owner decision. Readable
+    // items and warnings must survive either way.
+    #[test]
+    fn base_field_is_ignored_while_readable_items_survive_the_gap() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            ..checkout("bbb")
+        };
+        b.status(&mut repo, &json!({"base":null,"warnings":["base fetch failed"],"branches":[
+            {"current":true,"branch":"topic","commit":"bbb","proof":"pending","review":"none",
+             "ahead":null,"behind":null},
+            {"current":false,"branch":"older","commit":"ccc","proof":"failed","review":"blocking",
+             "ahead":2,"behind":3},
+            {"branch":"broken"}
+        ]}));
+        assert_eq!(
+            b.warnings,
+            [
+                "demo: base fetch failed",
+                "demo / topic: distance to base unknown",
+                "demo: unreadable branch",
+            ]
+        );
+        assert_eq!(b.blocked, ["demo / topic: checks pending"]);
+        assert_eq!(
+            b.other,
+            ["demo / older: 3 commits behind the fetched base · checks failed · blocking review"]
+        );
+        assert_eq!(repo.proof, "pending");
+        assert_eq!(repo.ahead, None);
+        assert!(repo.review.is_empty() && repo.approval.is_empty());
+        assert!(!repo.status_known);
     }
 }

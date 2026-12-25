@@ -1,4 +1,4 @@
-use super::event::{Event, Link, link};
+use super::event::{Event, Link, link, parent};
 use super::store::{self, Sources};
 use serde_json::{Value, json};
 use std::fs;
@@ -346,5 +346,94 @@ fn index_tracks_retention_deduplicates_and_keeps_good_rows() {
         0
     );
     drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_shared_work_key_is_context_not_a_causal_edge() {
+    let id = "wid.0123456789abcdef0123456789abcdef";
+    let a = Event {
+        repo: "alpha".into(),
+        id: "a1".into(),
+        work: id.into(),
+        kind: "check.finished".into(),
+        status: "passed".into(),
+        commit: "a".repeat(40),
+        tree: "b".repeat(40),
+        operation: "op-a".into(),
+        ..Default::default()
+    };
+    let b = Event {
+        repo: "alpha".into(),
+        id: "b2".into(),
+        work: id.into(),
+        kind: "review.verdict".into(),
+        status: "fine".into(),
+        commit: "c".repeat(40),
+        tree: "d".repeat(40),
+        operation: "op-b".into(),
+        ..Default::default()
+    };
+    let events = vec![a.clone(), b.clone()];
+    for complete in [true, false] {
+        assert_eq!(
+            link(&a, &b, &events, complete),
+            Some(Link::Shared("SHARED WORK"))
+        );
+        assert_eq!(
+            link(&b, &a, &events, complete),
+            Some(Link::Shared("SHARED WORK"))
+        );
+    }
+    assert!(parent(&a, &events).is_none());
+    assert!(parent(&b, &events).is_none());
+    // Context alone also raises no "link unavailable" gap.
+    let snapshot = store::Snapshot {
+        events,
+        ..Default::default()
+    };
+    assert!(snapshot.warnings(None).is_empty());
+}
+
+#[test]
+fn unsupported_schema_version_is_a_visible_gap_not_silent_loss() {
+    let dir = std::env::temp_dir().join(format!(
+        "leon-test-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    let occurrences = dir.join("false/occurrences");
+    fs::create_dir_all(&occurrences).unwrap();
+    let valid = event(
+        "work-101-2",
+        "toimija",
+        "work.started",
+        json!({"session":"101-2","program":"demo"}),
+    );
+    fs::write(occurrences.join("work-101-2.json"), valid.to_string()).unwrap();
+    // The only defect in this record is the unsupported schema_version.
+    let mut unsupported = event(
+        "work-202-4",
+        "toimija",
+        "work.started",
+        json!({"session":"202-4","program":"demo"}),
+    );
+    unsupported["correlation_keys"] = json!(["202-4"]);
+    unsupported["schema_version"] = json!("2");
+    fs::write(occurrences.join("work-202-4.json"), unsupported.to_string()).unwrap();
+    let mut events = vec![];
+    let mut gaps = vec![];
+    crate::raw::scan(&mut events, &mut gaps, "demo", &dir, false);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, "work-101-2");
+    assert_eq!(gaps, ["demo: 1 unreadable or invalid event(s)"]);
+    let mut snapshot = store::Snapshot::default();
+    snapshot.scan("demo", &dir, false);
+    assert_eq!(snapshot.events.len(), 1);
+    assert!(snapshot.incomplete.contains("demo"));
+    assert_eq!(
+        snapshot.warnings(None),
+        ["demo: 1 unreadable or invalid event(s)"]
+    );
     fs::remove_dir_all(dir).unwrap();
 }

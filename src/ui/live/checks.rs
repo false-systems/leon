@@ -348,4 +348,53 @@ mod tests {
         });
         assert!(checkout_check(&tip, &data).is_none());
     }
+
+    #[test]
+    fn newer_or_unreadable_run_reports_are_never_the_selected_runs_proof() {
+        let event = check();
+        let report = json!({
+            "schema":"sykli-run-status.v1","state":"completed","run":"first",
+            "outcome":"failed","subject":{"tree":"snapshot","commit":null},
+            "tasks":[{"name":"tests","state":"failed"}]
+        });
+        assert_eq!(
+            outcomes(&event, &report).unwrap(),
+            [("tests".into(), "failed".into())]
+        );
+        // A newer run's passing report is not the selected run's proof.
+        let mut newer = report.clone();
+        newer["run"] = json!("second");
+        newer["outcome"] = json!("passed");
+        newer["tasks"] = json!([{"name":"tests","state":"passed"}]);
+        assert!(outcomes(&event, &newer).is_none());
+        // Explicitly incomplete or contradictory evidence is never displayed.
+        for (key, value) in [
+            ("state", json!("running")),
+            ("outcome", json!("passed")),
+            ("schema", json!("sykli-run-status.v2")),
+        ] {
+            let mut other = report.clone();
+            other[key] = value;
+            assert!(outcomes(&event, &other).is_none(), "{key}");
+        }
+        let mut other_tree = report.clone();
+        other_tree["subject"]["tree"] = json!("elsewhere");
+        assert!(outcomes(&event, &other_tree).is_none());
+        let mut unreadable = report.clone();
+        unreadable["tasks"] = json!("not a list");
+        assert!(outcomes(&event, &unreadable).is_none());
+        let mut empty = report.clone();
+        empty["tasks"] = json!([]);
+        assert!(outcomes(&event, &empty).is_none());
+        // A different commit is different evidence, even for the same run.
+        let committed = Event {
+            commit: "abc".into(),
+            ..check()
+        };
+        let mut other_commit = report.clone();
+        other_commit["subject"]["commit"] = json!("def");
+        assert!(outcomes(&committed, &other_commit).is_none());
+        other_commit["subject"]["commit"] = json!("abc");
+        assert!(outcomes(&committed, &other_commit).is_some());
+    }
 }

@@ -15,7 +15,7 @@ fn stations(r: &Repo, linux: bool) -> [Station; 3] {
         "proven" => Pass("Passed"),
         "failed" => Hold("Failed"),
         "conflict" => Hold("Conflict"),
-        "pending" => Hold("Pending"),
+        "pending" | "partial" | "stale" => Hold("Pending"),
         "none" => Hold("No proof"),
         _ => Unknown("Unknown"),
     };
@@ -581,6 +581,20 @@ mod tests {
         );
         r.proof = "failed".into();
         assert_eq!(stations(&r, true)[0], Hold("Failed"));
+    }
+
+    #[test]
+    fn partial_and_stale_use_pending_station_and_unknown_tokens_stay_unknown() {
+        use super::{Station::*, stations};
+        let mut r = crate::brief::Repo::default();
+        for proof in ["pending", "partial", "stale"] {
+            r.proof = proof.into();
+            assert_eq!(stations(&r, false)[0], Hold("Pending"), "{proof}");
+        }
+        for proof in ["unknown", "passed", "future-token"] {
+            r.proof = proof.into();
+            assert_eq!(stations(&r, false)[0], Unknown("Unknown"), "{proof}");
+        }
     }
 
     #[test]

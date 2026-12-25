@@ -1,6 +1,6 @@
 //! Imported reports are display data only. No path, command or event lookup
 //! ever comes from the laptop's JSON.
-use crate::brief::{Brief, Change, Repo};
+use crate::brief::{Brief, Change, Repo, proof_reason};
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
@@ -69,13 +69,9 @@ fn parse(v: &Value) -> Option<Laptop> {
             });
         }
         repo.status_known &= !repo.branch.is_empty() && !repo.changes.is_empty();
-        let expected = match repo.proof.as_str() {
-            "proven" => None,
-            "failed" => Some("checks failed"),
-            "none" => Some("no proof for this commit"),
-            "conflict" => Some("check results conflict"),
-            "pending" => Some("checks pending"),
-            _ => {
+        let expected = match proof_reason(&repo.proof) {
+            Some(reason) => reason,
+            None => {
                 repo.status_known = false;
                 None
             }
@@ -178,6 +174,23 @@ mod tests {
                 .iter()
                 .any(|b| b.starts_with("two / main: "))
         );
+    }
+
+    #[test]
+    fn partial_and_stale_saved_proof_reasons_remain_known() {
+        for (proof, reason) in [("partial", "partial proof"), ("stale", "proof stale")] {
+            let blocked = format!("demo / main: {reason}");
+            let report = parse(&serde_json::json!({
+                "schema":"leon-linux.v1","host":"second","stamp":"2026-12-22  12:45:00 UTC",
+                "decisions":[],"blocked":[blocked],"other":[],"warnings":[],
+                "repos":[{"name":"demo","branch":"main","proof":proof,"status_known":true,
+                  "changes":[{"id":"abc","stamp":"22 Dec","subject":"demo"}]}]
+            }))
+            .unwrap();
+            assert!(report.data.repos[0].status_known, "{proof}");
+            assert!(report.data.warnings.is_empty(), "{proof}");
+            assert_eq!(report.data.blocked, [format!("demo / main: {reason}")]);
+        }
     }
 
     #[test]
