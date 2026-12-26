@@ -481,8 +481,8 @@ mod tests {
         assert!(b.warnings.iter().any(|w| w.contains("missing base")));
     }
 
-    // WP00-LEON-C1 pin: proof "pending" surfaces as "checks pending" in
-    // proof_reason.
+    // Ratified draft-sykli-proof-v2.md §7 Leon vector: proof "pending"
+    // stays visible as "checks pending" in proof_reason.
     #[test]
     fn proof_pending_surfaces_as_checks_pending() {
         let mut b = Brief::default();
