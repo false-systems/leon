@@ -16,6 +16,8 @@ fn stations(r: &Repo, linux: bool) -> [Station; 3] {
         "failed" => Hold("Failed"),
         "conflict" => Hold("Conflict"),
         "pending" => Hold("Pending"),
+        "partial" => Hold("Partial"),
+        "stale" => Hold("Stale"),
         "none" => Hold("No proof"),
         _ => Unknown("Unknown"),
     };
@@ -581,6 +583,28 @@ mod tests {
         );
         r.proof = "failed".into();
         assert_eq!(stations(&r, true)[0], Hold("Failed"));
+    }
+
+    /// Owner choice (D05-L): partial and stale get their own Hold station
+    /// labels — the ratified table recognizes them as distinct advisory
+    /// reasons, and reusing "Pending" would say checks are still running.
+    /// Unknown and unrecognized tokens stay Unknown.
+    #[test]
+    fn partial_and_stale_have_their_own_hold_station_and_unknown_tokens_stay_unknown() {
+        use super::{Station::*, stations};
+        let mut r = crate::brief::Repo::default();
+        for (proof, station) in [
+            ("pending", Hold("Pending")),
+            ("partial", Hold("Partial")),
+            ("stale", Hold("Stale")),
+        ] {
+            r.proof = proof.into();
+            assert_eq!(stations(&r, false)[0], station, "{proof}");
+        }
+        for proof in ["unknown", "passed", "future-token"] {
+            r.proof = proof.into();
+            assert_eq!(stations(&r, false)[0], Unknown("Unknown"), "{proof}");
+        }
     }
 
     #[test]

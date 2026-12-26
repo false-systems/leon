@@ -96,15 +96,22 @@ fn leg(data: &Brief, i: usize, j: usize) -> Leg {
     if let Some((_, reason)) = approval {
         detail.push_str(&format!("\n{reason}"));
     }
-    let (outcome, why) = if let Some(reason) = holds
-        .iter()
-        .find(|s| !matches!(**s, "waiting for approval" | "checks pending"))
-    {
+    let (outcome, why) = if let Some(reason) = holds.iter().find(|s| {
+        !matches!(
+            **s,
+            "waiting for approval" | "checks pending" | "partial proof" | "proof stale"
+        )
+    }) {
         (Outcome::Stuck, *reason)
     } else if approval.is_some() || holds.contains(&"waiting for approval") {
         (Outcome::Waiting, "approval")
     } else if holds.contains(&"checks pending") {
         (Outcome::Open, "checking")
+    } else if let Some(reason) = holds
+        .iter()
+        .find(|s| matches!(**s, "partial proof" | "proof stale"))
+    {
+        (Outcome::Open, *reason)
     // If the jth ancestor were not in base, at least j+1 commits
     // (the whole path back to it) would be ahead of base.
     } else if change.is_some() && repo.ahead.is_some_and(|ahead| ahead <= j as u64) {
@@ -1197,5 +1204,101 @@ mod tests {
                 .iter()
                 .any(|r| r.text == "b / work: waiting for approval")
         );
+    }
+
+    #[test]
+    fn historical_occurrences_never_become_proof_or_permission() {
+        let mut b = Brief::default();
+        b.repos.push(Repo {
+            name: "a".into(),
+            branch: "main".into(),
+            changes: vec![Change {
+                tree: "tree".into(),
+                id: "tip".into(),
+                subject: "subject".into(),
+                stamp: "12:30".into(),
+                merged_tip: None,
+                merge_ref: None,
+            }],
+            ..Default::default()
+        });
+        let work = "wid.0123456789abcdef0123456789abcdef";
+        let event = |kind: &str, status: &str, commit: &str, at: i64| super::Event {
+            repo: "a".into(),
+            work: work.into(),
+            kind: kind.into(),
+            status: status.into(),
+            commit: commit.into(),
+            tree: "tree".into(),
+            at: chrono::DateTime::from_timestamp(at, 0).unwrap(),
+            ..Default::default()
+        };
+        // The recorded revision matches the checkout, but the base is
+        // unconfirmed: historical pass/review/merge occurrences stay display
+        // detail and never produce a Done outcome.
+        let events = vec![
+            event("check.finished", "passed", "tip", 100),
+            event("review.verdict", "fine", "tip", 101),
+            event("land.merged", "merged", "tip", 102),
+        ];
+        let tasks = super::by_work(&b, &events, None);
+        assert_eq!(tasks.len(), 1);
+        let leg = &tasks[0].legs[0];
+        assert_eq!(leg.outcome, Outcome::Unknown);
+        assert_eq!(leg.why, "base unconfirmed");
+        assert!(leg.detail.contains("Checks passed"));
+        assert!(leg.detail.contains("Review found no concerns"));
+        assert!(leg.detail.contains("Merge observed"));
+        // On a revision the checkout cannot confirm, each recorded occurrence
+        // stays an open observation, never proof, Done, or permission.
+        for (first, why) in [(0, "checks passed"), (1, "reviewed"), (2, "merge recorded")] {
+            let mut rotated = vec![
+                event("check.finished", "passed", "old", 100),
+                event("review.verdict", "fine", "old", 101),
+                event("land.merged", "merged", "old", 102),
+            ];
+            rotated.rotate_left(first);
+            let tasks = super::by_work(&b, &rotated, None);
+            let work_task = tasks.iter().find(|t| t.work.is_some()).unwrap();
+            assert_eq!(work_task.legs.len(), 1);
+            assert_eq!(work_task.legs[0].outcome, Outcome::Open);
+            assert_eq!(work_task.legs[0].why, why);
+            assert!(tasks.iter().all(|t| t.legs.iter().all(|l| {
+                !matches!(l.outcome, Outcome::Done | Outcome::Waiting)
+                    && !l.why.contains("approval")
+            })));
+        }
+    }
+
+    #[test]
+    fn pending_checks_are_open_and_failures_dominate() {
+        let mut b = Brief::default();
+        b.repos.push(repo("a", "team/new"));
+        b.blocked.push("a / main: checks pending".into());
+        let item = super::leg(&b, 0, 0);
+        assert_eq!(item.outcome, Outcome::Open);
+        assert_eq!(item.why, "checking");
+        b.blocked[0] = "a / main: checks failed · checks pending".into();
+        let item = super::leg(&b, 0, 0);
+        assert_eq!(item.outcome, Outcome::Stuck);
+        assert_eq!(item.why, "checks failed");
+    }
+
+    #[test]
+    fn partial_and_stale_reasons_are_open_and_failures_dominate() {
+        let mut b = Brief::default();
+        b.repos.push(repo("a", "team/new"));
+        for reason in ["partial proof", "proof stale"] {
+            b.blocked.clear();
+            b.blocked.push(format!("a / main: {reason}"));
+            let item = super::leg(&b, 0, 0);
+            assert_eq!(item.outcome, Outcome::Open, "{reason}");
+            assert_eq!(item.why, reason, "{reason}");
+
+            b.blocked[0] = format!("a / main: checks failed · {reason}");
+            let item = super::leg(&b, 0, 0);
+            assert_eq!(item.outcome, Outcome::Stuck, "{reason}");
+            assert_eq!(item.why, "checks failed", "{reason}");
+        }
     }
 }
