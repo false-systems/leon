@@ -38,9 +38,12 @@ type Arriving = mpsc::Receiver<Result<Vec<u8>, String>>;
 /// (review round 2, look): a blocked read cannot be interrupted from
 /// outside, but a non-blocking one returns WouldBlock and the drain
 /// loop can stop itself. No libc crate — two foreign calls, the
-/// journal.rs pattern.
+/// journal.rs pattern. A failed setup is said, never ignored: a
+/// blocking drain would hold its thread and fd past the deadline
+/// exactly when a descendant escapes the group kill (review round 3,
+/// look).
 #[cfg(unix)]
-fn set_nonblocking(fd: std::os::unix::io::RawFd) {
+fn set_nonblocking(fd: std::os::unix::io::RawFd, who: &str) -> Result<(), String> {
     unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
@@ -51,9 +54,17 @@ fn set_nonblocking(fd: std::os::unix::io::RawFd) {
     #[cfg(not(target_os = "macos"))]
     const O_NONBLOCK: i32 = 0x800;
     let flags = unsafe { fcntl(fd, F_GETFL) };
-    if flags >= 0 {
-        let _ = unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) };
+    if flags < 0 {
+        return Err(format!(
+            "{who}: cannot read the pipe's flags (fcntl F_GETFL failed), so the drain's deadline would not hold; said"
+        ));
     }
+    if unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
+        return Err(format!(
+            "{who}: cannot make the pipe non-blocking (fcntl F_SETFL failed), so the drain's deadline would not hold; said"
+        ));
+    }
+    Ok(())
 }
 
 /// Drain `from` on a thread of its own, reading at most `cap` bytes and
@@ -77,7 +88,11 @@ fn drain_capped(
         let mut bytes = Vec::new();
         let mut piece = [0u8; 64 * 1024];
         let result = loop {
-            match from.read(&mut piece) {
+            // Read only the remaining allowance (cap + 1 - held), so the
+            // drain never holds more than cap + 1 bytes however large a
+            // single read could return (review round 3, look).
+            let want = (cap + 1 - bytes.len()).min(piece.len());
+            match from.read(&mut piece[..want]) {
                 Ok(0) => break Ok(bytes),
                 Ok(n) => {
                     bytes.extend_from_slice(&piece[..n]);
@@ -161,8 +176,8 @@ pub(crate) fn wait_bounded(
         .ok_or_else(|| format!("{who}'s stderr is piped"))?;
     #[cfg(unix)]
     {
-        set_nonblocking(stdout.as_raw_fd());
-        set_nonblocking(stderr.as_raw_fd());
+        set_nonblocking(stdout.as_raw_fd(), who)?;
+        set_nonblocking(stderr.as_raw_fd(), who)?;
     }
     let over = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
@@ -395,7 +410,7 @@ mod tests {
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
-        set_nonblocking(stdout.as_raw_fd());
+        set_nonblocking(stdout.as_raw_fd(), "sh").unwrap();
         let over = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + Duration::from_secs(1);
         let arriving = drain_capped(stdout, OUTPUT_CAP, over, "sh".to_string(), deadline);
