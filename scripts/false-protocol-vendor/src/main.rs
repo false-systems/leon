@@ -299,7 +299,12 @@ fn replace_refuses_an_unexpected_entry_and_keeps_the_old_copy() -> io::Result<()
     fs::write(dir.join("src/occurrence/event.rs"), "old")?;
     fs::write(dir.join("unexpected.txt"), "keep me")?;
     fs::write(root.join(PIN), "old pin")?;
-    fs::create_dir_all(stage.join(DIR))?;
+    // A complete staged replacement: without the pre-replacement inventory
+    // check this install would succeed and replace the old copy, so the
+    // assertions below pin that check and not some later failure.
+    fs::create_dir_all(stage.join(DIR).join("src/occurrence"))?;
+    fs::write(stage.join(DIR).join("src/occurrence/event.rs"), "new")?;
+    fs::write(stage.join(PIN), "new pin")?;
 
     // The pre-replacement inventory refuses the copy with the unexpected
     // entry before anything moves, so nothing is replaced or deleted.
