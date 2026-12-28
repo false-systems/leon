@@ -1,0 +1,45 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "6e00b127d22b4c4b92dccf929cd456c2f941467b",
+  "head": "7698402632908ff0617047c22ef47a117061174f",
+  "base": "51257a10d3f4ce63c2f79d1b868d8a49982c20cd",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "scripts/vendor-false-protocol.sh:16 The new 107-line shell implementation handles hashing, inventory validation, publishing and rollback, violating the repository’s explicit requirement that tooling logic be written in Rust."
+    },
+    {
+      "level": "blocking",
+      "text": "scripts/vendor-false-protocol.sh:83 Refresh recursively deletes the previous vendor directory without checking its inventory first, silently destroying unexpected local files that the companion SDLC vendor tool explicitly protects."
+    },
+    {
+      "level": "look",
+      "text": "docs/contracts.md:131 The verification report incorrectly says `passed` maps to proven, although `src/brief.rs:517-529` explicitly tests that it produces an unknown-proof warning."
+    },
+    {
+      "level": "look",
+      "text": "docs/leon-linux.v1.md:72 The documented incomplete-coverage warning condition is reversed, since `src/linux.rs` adds it when at least one checkout is unknown and the saved warnings are empty."
+    },
+    {
+      "level": "look",
+      "text": "docs/leon-linux.v1.md:54 The work-row specification omits mandatory status tokens and the checkout-only restriction for non-knowledge events, so a producer following it can generate reports Leon refuses."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798496819,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
