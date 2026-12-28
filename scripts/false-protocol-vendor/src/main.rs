@@ -32,9 +32,25 @@ fn require_kind(path: &Path, directory: bool) -> io::Result<()> {
 }
 
 fn relative(dir: &Path, path: &Path) -> io::Result<String> {
-    path.strip_prefix(dir)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .map_err(|e| Error::other(e.to_string()))
+    // Join the path components, never normalizing separators: on Unix a
+    // backslash is a literal filename character, so a file named
+    // `src\occurrence\event.rs` must not pass as the known
+    // src/occurrence/event.rs and be replaced away unread.
+    let rest = path
+        .strip_prefix(dir)
+        .map_err(|e| Error::other(e.to_string()))?;
+    let mut name = String::new();
+    for component in rest.components() {
+        let part = component
+            .as_os_str()
+            .to_str()
+            .ok_or_else(|| Error::other("non-UTF-8 path"))?;
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(part);
+    }
+    Ok(name)
 }
 
 // Read only the four known names, never a path supplied by a pin. Refuse
@@ -270,5 +286,38 @@ fn failed_pin_publish_restores_both_directories() -> io::Result<()> {
     assert_eq!(fs::read(root.join(PIN))?, b"old pin");
     assert_eq!(fs::read(root.join(&file))?, b"old");
     assert_eq!(fs::read(stage.join(&file))?, b"new");
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn replace_refuses_an_unexpected_entry_and_keeps_the_old_copy() -> io::Result<()> {
+    let root = env::temp_dir().join(format!("false-protocol-inventory-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let stage = root.join("stage");
+    let dir = root.join(DIR);
+    fs::create_dir_all(dir.join("src/occurrence"))?;
+    fs::write(dir.join("src/occurrence/event.rs"), "old")?;
+    fs::write(dir.join("unexpected.txt"), "keep me")?;
+    fs::write(root.join(PIN), "old pin")?;
+    fs::create_dir_all(stage.join(DIR))?;
+
+    // The pre-replacement inventory refuses the copy with the unexpected
+    // entry before anything moves, so nothing is replaced or deleted.
+    assert!(install(&root, &stage).is_err());
+    assert_eq!(fs::read(dir.join("unexpected.txt"))?, b"keep me");
+    assert_eq!(fs::read(dir.join("src/occurrence/event.rs"))?, b"old");
+    assert_eq!(fs::read(root.join(PIN))?, b"old pin");
+    fs::remove_dir_all(root)
+}
+
+#[cfg(unix)]
+#[test]
+fn inventory_refuses_a_backslash_name_that_would_normalize_to_a_known_file() -> io::Result<()> {
+    let root = env::temp_dir().join(format!("false-protocol-backslash-{}", std::process::id()));
+    let dir = root.join(DIR);
+    fs::create_dir_all(&dir)?;
+    // On Unix a backslash is a literal filename character, not a separator.
+    fs::write(dir.join("src\\occurrence\\event.rs"), "odd")?;
+    assert!(inventory(&dir).is_err());
     fs::remove_dir_all(root)
 }
