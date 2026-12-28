@@ -1,4 +1,5 @@
 mod brief;
+mod child;
 mod context;
 mod event;
 mod fonts;

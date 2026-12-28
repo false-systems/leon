@@ -1,6 +1,8 @@
 //! Build on the laptop, without the desktop dependencies.
 #[path = "../src/brief.rs"]
 mod brief;
+#[path = "../src/child.rs"]
+mod child;
 #[path = "../src/local.rs"]
 mod local;
 #[path = "../src/raw.rs"]

@@ -1,5 +1,5 @@
 //! A point-in-time local reading. Never turn old occurrence flags into pending decisions.
-use crate::local::local;
+use crate::local::{BoundedOutput, local};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +123,7 @@ impl Brief {
                     "HEAD",
                     "--",
                 ])
-                .output();
+                .output_bounded();
             if let Ok(out) = history
                 && out.status.success()
             {
@@ -174,7 +174,7 @@ impl Brief {
         args: &[&str],
         schema: &str,
     ) -> Option<Value> {
-        let out = match local(tool, path).args(args).output() {
+        let out = match local(tool, path).args(args).output_bounded() {
             Err(err) => {
                 self.warnings
                     .push(format!("{source}: cannot run {tool}: {err}"));

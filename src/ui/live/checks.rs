@@ -1,6 +1,7 @@
 //! Selected run only. Never copy logs, arguments or output into UI state.
 use super::*;
 use crate::event::short;
+use crate::local::BoundedOutput;
 use route::Step;
 
 type Outcomes = Vec<(String, String)>;
@@ -58,7 +59,7 @@ fn read(path: &Path, e: &Event) -> Option<Outcomes> {
     }
     let out = crate::local::local("sykli", path)
         .args(["status", "--run", &e.run, "--json"])
-        .output()
+        .output_bounded()
         .ok()?;
     out.status.success().then_some(())?;
     outcomes(e, &serde_json::from_slice(&out.stdout).ok()?)
