@@ -1,0 +1,34 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "ab809bf3416c4303d6b2cd662fb22b7fa87425ca",
+  "head": "c46ef585fe9cbcbad856c3da66f0528de7d38b9c",
+  "base": "f9519b2f02d8a4071e7fe0cf7132d4284c1b9c8b",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/child.rs:53 Both `fcntl` failures are silently ignored, so a failed nonblocking setup can still leave a drain thread and its descriptor blocked indefinitely when a descendant escapes the process group."
+    },
+    {
+      "level": "look",
+      "text": "src/child.rs:79 The new drain reads and appends a full 64 KiB chunk before checking the cap, allowing each stream to exceed its stated memory bound by up to 64 KiB."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798453120,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "33dd97f95dbef8ebc36e8bcafc3fea132a2746ed"
+}
