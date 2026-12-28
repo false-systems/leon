@@ -281,6 +281,10 @@ It contains local names and identifiers, not transcripts, decision bodies
 or raw payloads. Git titles and Ohjaa list output stay in memory only.
 Nothing is sent anywhere.
 
+Leon's contract reads, their read scope and the vendored contract pins are
+registered in [contracts.md](contracts.md); the saved Linux report shape is
+specified in [leon-linux.v1.md](leon-linux.v1.md).
+
 ## Build and verify
 
 Keep `--locked` on builds. GPUI 0.2.2 pulls in xattr 0.2.3, which

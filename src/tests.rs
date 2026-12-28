@@ -1,7 +1,17 @@
 use super::event::{Event, Link, link, parent};
 use super::store::{self, Sources};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
+
+// The vendored sdlc.v1 vectors, compiled so their own tests run in Leon's
+// gate (register E-27; owner answer OQ-6: Leon vendors sdlc.v1 like the
+// other four tools). rustfmt must not descend into the vendored file: its
+// bytes are pinned by vendor/sdlc.v1.contract and checked by
+// scripts/vendor-sdlc-contract.sh --check.
+#[rustfmt::skip]
+#[path = "../vendor/sdlc.v1/vectors.rs"]
+mod vectors;
 
 fn event(id: &str, source: &str, kind: &str, data: Value) -> Value {
     json!({"id":id,"source":source,"type":kind,"data":data,
@@ -436,4 +446,172 @@ fn unsupported_schema_version_is_a_visible_gap_not_silent_loss() {
         ["demo: 1 unreadable or invalid event(s)"]
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn dictionary() -> Value {
+    serde_json::from_str(include_str!("../vendor/sdlc.v1/sdlc.v1.json"))
+        .expect("the vendored dictionary parses")
+}
+
+fn declared(dictionary: &Value) -> BTreeSet<(String, String)> {
+    dictionary["events"]
+        .as_object()
+        .expect("events object")
+        .iter()
+        .flat_map(|(source, kinds)| {
+            kinds
+                .as_array()
+                .expect("kind list")
+                .iter()
+                .map(move |kind| (source.clone(), kind.as_str().expect("kind name").to_owned()))
+        })
+        .collect()
+}
+
+// The envelope Leon must accept for one declared (source, kind) pair,
+// carrying the vendored vectors' valid payload for that kind.
+fn declared_envelope(source: &str, kind: &str) -> Value {
+    let data = vectors::valid_payload(kind).expect("valid payload");
+    match kind {
+        "work.started" => {
+            let session = data["session"].as_str().expect("session").to_owned();
+            let mut v = event(&format!("work-{session}"), source, kind, data);
+            v["correlation_keys"] = json!([session]);
+            v
+        }
+        "check.finished" => {
+            let mut v = event(&"f".repeat(64), source, kind, data);
+            v["correlation_keys"] = json!([]);
+            v
+        }
+        "review.verdict" => {
+            let mut v = event("review-1", source, kind, data);
+            v["correlation_keys"] = json!([]);
+            v
+        }
+        "land.merged" => {
+            let mut v = event("land-1", source, kind, data);
+            v["correlation_keys"] = json!([]);
+            v
+        }
+        "session.traced" => {
+            let agent = data["agent"].as_str().expect("agent").to_owned();
+            let session = data["session"].as_str().expect("session").to_owned();
+            let commit = data["commit"].as_str().expect("commit").to_owned();
+            let mut v = event(&format!("{agent}-{session}-{commit}"), source, kind, data);
+            v["correlation_keys"] = json!([session]);
+            v
+        }
+        "knowledge.proposed" | "knowledge.accepted" => {
+            let topic = format!(
+                "{}-{}",
+                data["scope"].as_str().expect("scope"),
+                data["id"].as_str().expect("id")
+            );
+            let mut v = event("k1", source, kind, data);
+            v["correlation_keys"] = json!([topic]);
+            v
+        }
+        other => panic!(
+            "no envelope construction for declared kind {other}; extend Leon's read deliberately"
+        ),
+    }
+}
+
+#[test]
+fn vendored_dictionary_declares_exactly_the_event_kinds_leon_reads() {
+    let read: BTreeSet<(String, String)> = [
+        ("toimija", "work.started"),
+        ("sykli", "check.finished"),
+        ("sykli", "review.verdict"),
+        ("sykli", "land.merged"),
+        ("vessa", "session.traced"),
+        ("ohjaa", "knowledge.proposed"),
+        ("ohjaa", "knowledge.accepted"),
+    ]
+    .into_iter()
+    .map(|(source, kind)| (source.to_owned(), kind.to_owned()))
+    .collect();
+    assert_eq!(declared(&dictionary()), read);
+}
+
+#[test]
+fn declared_kinds_parse_with_their_valid_payload_and_undeclared_pairs_are_refused() {
+    for (source, kind) in declared(&dictionary()) {
+        let v = declared_envelope(&source, &kind);
+        assert!(
+            Event::parse("repo", source == "ohjaa", &v).is_some(),
+            "{source} {kind} must parse"
+        );
+    }
+    // A well-formed envelope from a producer the dictionary does not
+    // declare for that kind is not Leon's to read. The probe kinds are all
+    // declared kinds with a wrong producer, plus one undeclared kind.
+    for (source, kind) in [
+        ("toimija", "check.finished"),
+        ("sykli", "work.started"),
+        ("vessa", "knowledge.proposed"),
+        ("ohjaa", "work.started"),
+        ("leon", "work.started"),
+    ] {
+        let v = declared_envelope(source, kind);
+        assert!(
+            Event::parse("repo", source == "ohjaa", &v).is_none(),
+            "{source} {kind} must be refused"
+        );
+    }
+    let v = event("x1", "sykli", "foo.bar", json!({}));
+    assert!(
+        Event::parse("repo", false, &v).is_none(),
+        "undeclared kind must be refused"
+    );
+}
+
+#[test]
+fn envelope_reads_match_the_vendored_false_protocol_definition() {
+    // Register E-28: Leon keeps no src/occurrence/protocol.rs copy like the
+    // four tools; its envelope checks are inline in src/raw.rs. The upstream
+    // definition they follow is vendored and pinned
+    // (vendor/false-protocol.contract, scripts/vendor-false-protocol.sh).
+    // This test fails when a re-vendored definition no longer carries what
+    // the read assumes; it checks field presence, not semantics.
+    let event = include_str!("../vendor/false-protocol/src/occurrence/event.rs");
+    let types = include_str!("../vendor/false-protocol/src/occurrence/types.rs");
+    let store = include_str!("../vendor/false-protocol/src/occurrence/store.rs");
+    let time = include_str!("../vendor/false-protocol/src/occurrence/time.rs");
+    for field in [
+        "id",
+        "timestamp",
+        "source",
+        "severity",
+        "correlation_keys",
+        "causation_id",
+        "enrichment_state",
+        "data",
+        "schema_id",
+        "schema_version",
+    ] {
+        assert!(
+            event.contains(&format!("pub {field}:")),
+            "envelope field {field}"
+        );
+    }
+    assert!(event.contains("rename = \"type\""), "wire name type");
+    // The severity tokens src/raw.rs accepts are the pinned enum's
+    // snake_case variants, and only raw enrichment is read.
+    assert!(types.contains("rename_all = \"snake_case\""));
+    for variant in ["Debug", "Info", "Warning", "Error", "Critical"] {
+        assert!(types.contains(&format!("{variant},")), "severity {variant}");
+    }
+    assert!(
+        types.contains("enum EnrichmentState") && types.contains("Raw,"),
+        "enrichment state raw"
+    );
+    // The store layout src/raw.rs scans is the pinned {id}.json naming, and
+    // timestamps are RFC 3339 there, as chrono parses them here.
+    assert!(
+        store.contains("format!(\"{}.json\", occurrence.id)"),
+        "store file naming"
+    );
+    assert!(time.contains("rfc3339"), "RFC 3339 validation");
 }

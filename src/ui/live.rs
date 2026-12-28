@@ -313,6 +313,19 @@ impl Board {
     }
 
     fn ingest(&mut self, repo: &str, v: &Value, partial: bool) {
+        // Register E-11 consumer pin (owner answer OQ-5): dual-read the
+        // unversioned producer, which omits `schema`, and the versioned
+        // "toimija-sessions.v1" document, whose field shape this read
+        // already follows. Any other schema is a said gap, never a silent
+        // misread; the shape changes only through Toimija's version path.
+        if let Some(schema) = v.get("schema")
+            && schema.as_str() != Some("toimija-sessions.v1")
+        {
+            self.partial_scans.insert(repo.into());
+            self.gaps
+                .insert(format!("{repo}: unsupported sessions schema"));
+            return;
+        }
         if partial || v["coverage"]["status"] != "available" {
             self.partial_scans.insert(repo.into());
             self.gaps.insert(format!("{repo}: partial session list"));
@@ -876,5 +889,42 @@ mod tests {
         assert_eq!(route::steps(&worker, "a", &data).len(), 1);
         worker.task_since = 111;
         assert!(route::steps(&worker, "a", &data).is_empty());
+    }
+
+    #[test]
+    fn sessions_dual_read_unversioned_and_v1_and_refuse_other_schemas() {
+        // E-11 consumer pin: the unversioned producer omits `schema`; the
+        // versioned document carries "toimija-sessions.v1" with the same
+        // field shape. Both read; anything else is a said gap.
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &json!({"coverage":{"status":"available"},"sessions":[session("a",10)]}),
+            false,
+        );
+        assert_eq!(board.rows.len(), 1);
+        assert!(board.gaps.is_empty());
+        let mut versioned = Board::default();
+        versioned.ingest(
+            "demo",
+            &json!({"schema":"toimija-sessions.v1","coverage":{"status":"available"},"sessions":[session("a",10)]}),
+            false,
+        );
+        assert_eq!(versioned.rows.len(), 1);
+        assert!(versioned.gaps.is_empty());
+        for schema in [json!("toimija-sessions.v2"), json!("other.v1"), Value::Null] {
+            let mut refused = Board::default();
+            refused.ingest(
+                "demo",
+                &json!({"schema":schema,"coverage":{"status":"available"},"sessions":[session("a",10)]}),
+                false,
+            );
+            assert!(refused.rows.is_empty(), "{schema}");
+            assert!(
+                refused.gaps.contains("demo: unsupported sessions schema"),
+                "{schema}"
+            );
+            assert!(refused.partial_scans.contains("demo"), "{schema}");
+        }
     }
 }

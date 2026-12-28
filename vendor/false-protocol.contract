@@ -1,0 +1,6 @@
+source: false-systems/false-protocol
+commit: 9a7df9f66d6e827b8ae3cf6aa147744012bf61e5
+sha256: bc014e961f6d231ee6efcce7af709578cdda7713f00d8e18efdc878646e38f82 src/occurrence/event.rs
+sha256: 8fdef9310b31297a7407fc7e226563a1a04bb72e70cea31e14dbf931f53def40 src/occurrence/types.rs
+sha256: 56a46a671f76ff0514978e5caf9a31f102281bc3558f615d9296755bcb87581f src/occurrence/time.rs
+sha256: 1aec0d5ab1ed8c262891d56fa6cd29421844b17ad8e8237fd66d0363a55a9c2c src/occurrence/store.rs
