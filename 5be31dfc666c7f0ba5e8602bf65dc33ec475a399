@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "5be31dfc666c7f0ba5e8602bf65dc33ec475a399",
+  "head": "63c581571dc2b109f91381c9572174b7dd3a0dfe",
+  "base": "51257a10d3f4ce63c2f79d1b868d8a49982c20cd",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "scripts/false-protocol-vendor/src/main.rs:306 The staged pin is missing, so removing the inventory check still makes `install` fail and roll back, leaving every assertion green and the earlier regression untested."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798497000,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "d376a17ad69f6689e8d10d2b6f44562c4bf29607"
+}
