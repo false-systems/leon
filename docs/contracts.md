@@ -1,0 +1,154 @@
+# Leon's contract reads and read scope (WP-12-L)
+
+> **Status:** WP-12-L companion document, 28 December 2026. Registers
+> Leon's reads of the other tools' artifacts per the D-10 read-scope rule,
+> with the owner's OQ-7 answer (register ALL listed reads) applied to the
+> two private-adjacent reads (§3). The read-scope register itself lives in
+> false-brain (`agent-tooling/contracts/`, main agent's scope); this document
+> is Leon's side of it. Register IDs (E-…) cite the false-brain
+> `contract-register.md` draft. Nothing here changes a producer or a shape.
+
+## 1. Vendored contracts (E-27, E-28; owner answer OQ-6)
+
+Leon vendors both shared contracts like the other four tools, each with a
+machine-checked pin written only by its `scripts/vendor-*.sh` and verified
+in the `test` gate task:
+
+| Contract | Vendored at | Pin | Writer | Gate check |
+| --- | --- | --- | --- | --- |
+| `sdlc.v1` dictionary + vectors (E-27) | `vendor/sdlc.v1/` | `vendor/sdlc.v1.contract` | `scripts/vendor-sdlc-contract.sh` (the same `scripts/sdlc-vendor` tool as the four tools) | `sh scripts/vendor-sdlc-contract.sh --check` |
+| false-protocol v0.2.1 occurrence envelope definition (E-28) | `vendor/false-protocol/src/occurrence/{event,types,time,store}.rs` | `vendor/false-protocol.contract` | `scripts/vendor-false-protocol.sh` | `sh scripts/vendor-false-protocol.sh --check` |
+
+Both pins are at the same upstream commits as the other tools:
+`sdlc.v1` at false-brain `35cccb510c0b3726566de29333c5fa82e34c9964`
+(byte-identical copies and pin), the envelope definition at false-protocol
+`9a7df9f66d6e827b8ae3cf6aa147744012bf61e5` (tag `v0.2.1`). `-text` in
+`.gitattributes` keeps the vendored bytes exact.
+
+Leon keeps no `src/occurrence/protocol.rs` copy like the four tools; its
+envelope checks are inline in `src/raw.rs` (`Event::parse`, `scan`). The
+E-28 pin therefore vendors the upstream definition those checks follow, and
+`src/tests.rs` `envelope_reads_match_the_vendored_false_protocol_definition`
+fails when a re-vendored definition no longer carries what the read assumes
+(field presence, severity tokens, `{id}.json` store naming, RFC 3339 —
+presence, not semantics). The `sdlc.v1` read side is pinned by
+`vendored_dictionary_declares_exactly_the_event_kinds_leon_reads` and
+`declared_kinds_parse_with_their_valid_payload_and_undeclared_pairs_are_refused`
+in `src/tests.rs`, plus the vendored `vectors.rs` compiled into the test
+build so its own payload tests run in Leon's gate. These are conformance
+tests: the runtime read is unchanged, and runtime dictionary enforcement
+would be a separate owner decision.
+
+## 2. Public contract reads (registered in false-brain)
+
+| Read | Contract | Where | Pin |
+| --- | --- | --- | --- |
+| `sykli status --json` | `sykli-branch-status.v1` (E-02) | `src/brief.rs:106-112` | schema filter `src/brief.rs:199` |
+| `sykli status --run ID --json` | `sykli-run-status.v1` (E-05) | `src/ui/live/checks.rs:56-66` | schema check `src/ui/live/checks.rs:10`; `.v2` refused (test `:375`) |
+| `ohjaa review --list --json` | `ohjaa-pending.v1` (E-13) | `src/brief.rs:155-161` | schema filter `src/brief.rs:199` |
+| `toimija sessions --json` | unversioned → `toimija-sessions.v1` (E-11) | `src/ui/live.rs:360-376` | dual-read gate `src/ui/live.rs:315-328` (§4) |
+| occurrence files `false/occurrences/*.json` | `sdlc.*` envelope (E-07) | `src/raw.rs:227+` | envelope checks `src/raw.rs:54-70`; dictionary conformance §1 |
+| Linux report import | `leon-linux.v1` (E-25) | `src/linux.rs:18-32` | schema check `src/linux.rs:32`; spec `docs/leon-linux.v1.md` |
+
+Unsupported versions are a said gap at the consumer, never a silent
+misread: a schema-mismatched document is refused whole with a warning.
+
+## 3. Read scope — private-adjacent reads (owner answer OQ-7: registered)
+
+Per the owner's OQ-7 answer, both of Leon's private-adjacent reads are
+registered here explicitly:
+
+- **E-18 — Leon scans the Ohjaa home for `knowledge.*` occurrences.**
+  `src/main.rs:65-71` resolves the Ohjaa home as `$XDG_CONFIG_HOME/ohjaa`
+  (absolute) else `~/.config/ohjaa`; `src/store.rs:192` scans it as the
+  machine root (`scan("Ohjaa home", &self.knowledge, true)`), and
+  `src/raw.rs:227+` reads `<home>/occurrences/*.json` (`.json` files only,
+  ≤200 files, ≤64 KiB each, file stem must equal the occurrence id), parsing
+  `("ohjaa", "knowledge.proposed" | "knowledge.accepted")`
+  (`src/raw.rs:192-201`). Read scope: occurrence files in the Ohjaa home
+  only — no proposal bodies, no other Ohjaa state. Occurrences are raw
+  facts; no proof, policy or admission is inferred from them. The same scan
+  runs in the Linux reporter (`linux/main.rs`, Ohjaa home under the same
+  config resolution).
+- **E-12 — Leon reads Toimija's state-dir work titles.**
+  `src/store.rs:54-96` `load_titles()` reads
+  `TOIMIJA_STATE_DIR`, else `$XDG_STATE_HOME/toimija`, else
+  `~/.local/state/toimija`, then `.toimija/work/<id>` — only for work IDs
+  already present in the scanned events, files ≤640 bytes, titles ≤160
+  chars, control characters (and U+2028/U+2029) refused. Titles are display
+  data only: never written to SQLite, never synced, never sent anywhere
+  (`Snapshot.titles` is "Display only; never part of sync or the on-disk
+  schema", `src/store.rs:17-18`; `docs/guide.md` "Express"). A work ID or
+  title is correlation, never progress or permission proof.
+
+## 4. E-11 consumer pin — `toimija sessions --json` dual-read
+
+Owner answer OQ-5: consumers dual-read the unversioned document and the
+versioned `"schema": "toimija-sessions.v1"` document before any shape
+change. Leon's read (`src/ui/live.rs:360-376` runs `toimija sessions --json`,
+plus `--outside-repos` for the workspace row, accepting exit 0 or 4) now
+gates on the schema at the top of `ingest` (`src/ui/live.rs:315-328`):
+
+- no `schema` key — the current unversioned producer — reads as before;
+- `"schema": "toimija-sessions.v1"` reads with the same field shape;
+- any other `schema` value (including explicit null) is refused as
+  `"<repo>: unsupported sessions schema"`: a said gap, the scan marked
+  partial, no session ingested.
+
+Pinned by `src/ui/live.rs` test
+`sessions_dual_read_unversioned_and_v1_and_refuse_other_schemas`. The
+producer-side version/negotiation path is WP-12-T scope; Leon's read follows
+whatever field shape `toimija-sessions.v1` declares, and a shape change
+still needs the dual-read window the D-10 rule requires.
+
+## 5. OQ-10 verification report — Leon's read of `sykli-commit-status.v2`
+
+Read-only verification, 28 December 2026, against leon `51257a1` and sykli
+`6de7edc`. **Leon has no `sykli-commit-status` read at all**: no
+`sykli status --commit` invocation exists anywhere in `src/`, `linux/`,
+`tests/` or `docs/` (grep-verified). Leon's only Sykli document reads are
+`sykli-branch-status.v1` and `sykli-run-status.v1` (§2). The register's
+E-03/E-04 note that "toimija and leon dual-read is not verified" resolves
+for Leon as: there is nothing to dual-read.
+
+The one coupling to a commit-status default switch is indirect:
+`sykli-branch-status.v1`'s per-branch `proof` is the verdict `status
+--commit` gives (sykli `src/status.rs:925-928`), but the branch surface
+never takes the v2 projector — sykli `src/status.rs:32-34` ("the branch
+surface never takes it (it stays v1)") and the `status_of(..., v2: false,
+..)` call at `src/status.rs:1172-1179`. So a v2 default switch for
+`--commit` alone changes no document Leon reads.
+
+The v2 entry shape (sykli `src/status.rs:755-769`) keeps `judgement` and
+carries only a repo-relative-or-null `path` (no absolute receipt paths; the
+v1 `current[].receipt` path field is gone). Leon reads no receipt paths —
+that direct read is Toimija's edge (register index row 21) — so the path
+change needs nothing on Leon's side.
+
+What Leon would need if the branch surface itself ever moved to v2 verdict
+tokens or a `sykli-branch-status.v2` schema: nothing today —
+`proof_reason` (`src/brief.rs:33-46`) already maps every v1 and v2 token
+(`proven`/`passed`→proven, `failed`, `conflict`, `none`, `pending`,
+`partial`, `stale`) and treats any unrecognized token (including v2's
+`unknown`) as a visible "proof unavailable" warning with `status_known`
+false, never as proof (pinned by `src/brief.rs` tests
+`unrecognized_proof_token_is_a_visible_warning`,
+`proof_token_table_maps_recognized_reasons_and_unknown_warnings`); and the
+schema filter (`src/brief.rs:199`) refuses a bumped document wholesale with
+a said warning. A dual-read to keep displaying proof across such a switch
+would be a coordinated consumer change with its own owner decision — not
+required by the commit-status v2 default switch itself. Separately, and
+unrelated to commit-status, Leon refuses `sykli-run-status.v2`
+(`src/ui/live/checks.rs:10,375`); any run-status v2 needs its own
+coordinated consumer change (register E-05).
+
+## 6. Open points for the owner / main agent
+
+- Runtime enforcement of the vendored `sdlc.v1` dictionary on Leon's read
+  path (today: conformance tests only, §1) — a behavior change needing its
+  own decision.
+- The false-brain-side spec + golden fixture for `leon-linux.v1` (register
+  §8 gap 1) and the report transport registration (E-25 known gap).
+- The read-scope register entry in false-brain naming E-18/E-12 as
+  registered per the OQ-7 answer (main agent's scope; this document is
+  Leon's side).
