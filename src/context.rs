@@ -1,6 +1,6 @@
 //! Optional local context for the window. Neither reader writes to the event index.
 use crate::event::Event;
-use crate::local::local;
+use crate::local::{BoundedOutput, local};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,7 @@ impl Subjects {
                 ])
                 .args(&ids)
                 .arg("--")
-                .output()
+                .output_bounded()
             else {
                 continue;
             };
@@ -146,7 +146,7 @@ pub struct Report {
 
 impl Report {
     pub fn read(path: &Path) -> Self {
-        match local("ohjaa", path).arg("list").output() {
+        match local("ohjaa", path).arg("list").output_bounded() {
             Ok(out) => Self::parse(
                 out.status.code(),
                 &String::from_utf8_lossy(&out.stdout),

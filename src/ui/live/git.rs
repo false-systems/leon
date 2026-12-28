@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::BoundedOutput;
 
 pub(super) const PARTIAL: &str = "Partial Git status · not all checkouts could be read";
 
@@ -33,7 +34,7 @@ impl Status {
                 "--git-common-dir",
                 "--show-toplevel",
             ])
-            .output()
+            .output_bounded()
             .ok()?;
         identity.status.success().then_some(())?;
         let mut paths = std::str::from_utf8(&identity.stdout)
@@ -69,7 +70,7 @@ impl Status {
                 "--get-regexp",
                 r"^filter\..*\.(process|clean)$",
             ])
-            .output()
+            .output_bounded()
             .ok()?;
         (filters.status.code() == Some(1)
             && filters.stderr.is_empty()
@@ -92,7 +93,7 @@ impl Status {
                 "--untracked-files=normal",
                 "--ignore-submodules=dirty",
             ])
-            .output()
+            .output_bounded()
             .ok()?;
         (out.status.success() && out.stderr.is_empty()).then_some(())?;
         Self::parse(std::str::from_utf8(&out.stdout).ok()?)

@@ -1,5 +1,6 @@
 //! Display-only projection of Toimija's open sessions, not a second event store.
 use super::*;
+use crate::local::BoundedOutput;
 mod checks;
 mod detail;
 mod git;
@@ -352,12 +353,16 @@ impl Board {
             if path == Path::new("/") {
                 cmd.arg("--outside-repos");
             }
-            match cmd.output() {
+            match cmd.output_bounded() {
                 Ok(out)
                     if matches!(out.status.code(), Some(0 | 4))
                         && let Ok(v) = serde_json::from_slice(&out.stdout) =>
                 {
                     board.ingest(repo, &v, !out.status.success())
+                }
+                Err(error) => {
+                    board.partial_scans.insert(repo.into());
+                    board.gaps.insert(format!("{repo}: {error}"));
                 }
                 _ => {
                     board.partial_scans.insert(repo.into());
@@ -389,10 +394,15 @@ impl Board {
         if !board.rows.is_empty() {
             match std::process::Command::new("/bin/ps")
                 .args(["-axo", "pid=,ppid=,comm="])
-                .output()
+                .output_bounded()
             {
                 Ok(out) if out.status.success() => {
                     board.running(&String::from_utf8_lossy(&out.stdout))
+                }
+                Err(error) => {
+                    board
+                        .gaps
+                        .insert(format!("Running tools unavailable: {error}"));
                 }
                 _ => {
                     board.gaps.insert("Running tools unavailable".into());
@@ -452,7 +462,7 @@ impl Board {
         let eligible = |w: &Worker| !temporary || w.follows(path);
         let out = crate::local::local("git", path)
             .args(["worktree", "list", "--porcelain", "-z"])
-            .output()
+            .output_bounded()
             .ok()?;
         (out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty()).then_some(())?;
         let mut root = None;
@@ -500,7 +510,7 @@ impl Board {
             ])
             .args(tips.keys())
             .arg("--")
-            .output()
+            .output_bounded()
             .ok()?;
         log.status.success().then_some(())?;
         for entry in String::from_utf8_lossy(&log.stdout).lines() {

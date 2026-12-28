@@ -1,6 +1,28 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Run `cmd` bounded (LEON-PROC, values ratified 2026-12-28): 10 s and
+/// 1 MiB per stream, and on timeout or over-cap the child is killed,
+/// reaped and the failure said. Callers degrade the display on the Err,
+/// exactly as they already do for a spawn failure.
+pub fn run(cmd: &mut Command) -> Result<std::process::Output, String> {
+    let who = cmd.get_program().to_string_lossy().into_owned();
+    crate::child::output_bounded(cmd, &who)
+}
+
+/// [`Command::output`] bounded: the same call, routed through [`run`].
+/// Production readers of external tools use this; test fixtures keep the
+/// unbounded [`Command::output`].
+pub trait BoundedOutput {
+    fn output_bounded(&mut self) -> Result<std::process::Output, String>;
+}
+
+impl BoundedOutput for Command {
+    fn output_bounded(&mut self) -> Result<std::process::Output, String> {
+        run(self)
+    }
+}
+
 // Finder does not normally inherit the shell's tool directories.
 pub fn local(name: &str, path: &Path) -> Command {
     let installed = std::env::var_os("HOME")
@@ -27,7 +49,7 @@ pub fn local(name: &str, path: &Path) -> Command {
 pub fn git_dir(path: &Path) -> Option<PathBuf> {
     let out = local("git", path)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
+        .output_bounded()
         .ok()?;
     if !out.status.success() {
         return None;
