@@ -17,7 +17,7 @@ in the `test` gate task:
 | Contract | Vendored at | Pin | Writer | Gate check |
 | --- | --- | --- | --- | --- |
 | `sdlc.v1` dictionary + vectors (E-27) | `vendor/sdlc.v1/` | `vendor/sdlc.v1.contract` | `scripts/vendor-sdlc-contract.sh` (the same `scripts/sdlc-vendor` tool as the four tools) | `sh scripts/vendor-sdlc-contract.sh --check` |
-| false-protocol v0.2.1 occurrence envelope definition (E-28) | `vendor/false-protocol/src/occurrence/{event,types,time,store}.rs` | `vendor/false-protocol.contract` | `scripts/vendor-false-protocol.sh` | `sh scripts/vendor-false-protocol.sh --check` |
+| false-protocol v0.2.1 occurrence envelope definition (E-28) | `vendor/false-protocol/src/occurrence/{event,types,time,store}.rs` | `vendor/false-protocol.contract` | `scripts/vendor-false-protocol.sh` → `scripts/false-protocol-vendor` (Rust, same shape as `scripts/sdlc-vendor`: inventory before replace, staged publish with rollback) | `sh scripts/vendor-false-protocol.sh --check` |
 
 Both pins are at the same upstream commits as the other tools:
 `sdlc.v1` at false-brain `35cccb510c0b3726566de29333c5fa82e34c9964`
@@ -126,14 +126,17 @@ that direct read is Toimija's edge (register index row 21) — so the path
 change needs nothing on Leon's side.
 
 What Leon would need if the branch surface itself ever moved to v2 verdict
-tokens or a `sykli-branch-status.v2` schema: nothing today —
-`proof_reason` (`src/brief.rs:33-46`) already maps every v1 and v2 token
-(`proven`/`passed`→proven, `failed`, `conflict`, `none`, `pending`,
-`partial`, `stale`) and treats any unrecognized token (including v2's
-`unknown`) as a visible "proof unavailable" warning with `status_known`
-false, never as proof (pinned by `src/brief.rs` tests
-`unrecognized_proof_token_is_a_visible_warning`,
-`proof_token_table_maps_recognized_reasons_and_unknown_warnings`); and the
+tokens or a `sykli-branch-status.v2` schema: nothing today.
+`proof_reason` (`src/brief.rs:34-45`) maps `proven`, `failed`, `conflict`,
+`none`, `pending`, `partial` and `stale`, and treats any other token as a
+visible "proof unavailable" warning with `status_known` false, never as
+proof. The v1 `passed` verdict never reaches Leon as `passed`: the branch
+surface translates it to `proven` before emitting (sykli
+`src/status.rs:1190`), and v2's `proven` token maps directly; were a
+`passed` or v2 `unknown` token to arrive, Leon would warn, not display
+(pinned by `src/brief.rs` tests
+`unrecognized_proof_token_is_a_visible_warning` and
+`proof_token_table_maps_recognized_reasons_and_unknown_warnings`). The
 schema filter (`src/brief.rs:199`) refuses a bumped document wholesale with
 a said warning. A dual-read to keep displaying proof across such a switch
 would be a coordinated consumer change with its own owner decision — not

@@ -3,3 +3,4 @@
 /scripts/vendor-sdlc-contract.sh -text
 /scripts/vendor-false-protocol.sh -text
 /scripts/sdlc-vendor/** -text
+/scripts/false-protocol-vendor/** -text

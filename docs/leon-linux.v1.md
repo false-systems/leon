@@ -48,15 +48,23 @@ One JSON object:
 null or a 40/64-digit lowercase hex digest; anything else refuses the report.
 
 `work[]` rows carry `work`, `repo`, `at` (RFC 3339), `kind`, `status`,
-`commit`, `tree`. A row is refused unless: `work` is a valid work ID
-(`wid.` + 32 lowercase hex); `repo` is `"Ohjaa home"` or one of the report's
-own `repos[].name`; `commit` and `tree` are empty or digests; and the
-`(kind, status, repo)` combination is one of: `check.finished` with a
-recorded outcome and a non-empty tree; `review.verdict` with
-`fine`/`look`/`blocking` and non-empty tree and commit; `session.traced` or
-`land.merged` with a non-empty commit; `work.started`; or
-`knowledge.proposed`/`knowledge.accepted` on the `"Ohjaa home"` row. Work
-rows are sorted newest first on import.
+`commit`, `tree`. A row is refused — refusing the whole report — unless:
+`work` is a valid work ID (`wid.` + 32 lowercase hex); `repo` is
+`"Ohjaa home"` or one of the report's own `repos[].name`; `commit` and
+`tree` are empty or digests; and the `(kind, status, repo)` combination is
+exactly one of (`src/linux.rs` `parse()`):
+
+| `kind` | `status` | `repo` | also required |
+| --- | --- | --- | --- |
+| `check.finished` | `passed` \| `failed` \| `blocked` \| `partial` \| `errored` \| `cached` | not `"Ohjaa home"` | `tree` non-empty |
+| `review.verdict` | `fine` \| `look` \| `blocking` | not `"Ohjaa home"` | `tree` and `commit` non-empty |
+| `session.traced` | `traced` | not `"Ohjaa home"` | `commit` non-empty |
+| `land.merged` | `merged` | not `"Ohjaa home"` | `commit` non-empty |
+| `work.started` | `started` | not `"Ohjaa home"` | — |
+| `knowledge.proposed` | `proposed` | `"Ohjaa home"` | — |
+| `knowledge.accepted` | `accepted` | `"Ohjaa home"` | — |
+
+Work rows are sorted newest first on import.
 
 ## 4. Consumer rules
 
@@ -69,9 +77,10 @@ rows are sorted newest first on import.
 - `status_known` is recomputed on import: a report cannot supply a missing
   blocker for a checkout it did not observe, and a `proof` token without a
   matching `blocked` entry marks the row not-known and adds the reason.
-- When every row is known but coverage was incomplete, the import adds
-  "The saved report has incomplete checkout information." — missing
-  coverage is said, never rendered as an empty result.
+- When the saved `warnings` list is empty but at least one checkout row is
+  not `status_known`, the import adds "The saved report has incomplete
+  checkout information." — missing coverage is said, never rendered as an
+  empty result.
 - Review and approval stops without a recorded hold show **Not saved**,
   never an inferred pass (docs/guide.md, "Linux reports").
 
