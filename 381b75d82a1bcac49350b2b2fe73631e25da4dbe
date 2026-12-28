@@ -1,0 +1,37 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "381b75d82a1bcac49350b2b2fe73631e25da4dbe",
+  "head": "5795eb9a91906db18871f0e11969135e7e85656d",
+  "base": "f9519b2f02d8a4071e7fe0cf7132d4284c1b9c8b",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/child.rs:35 A descendant that keeps a pipe open leaves the detached reader thread blocked indefinitely after the deadline, so repeated board refreshes can exhaust file descriptors and threads."
+    },
+    {
+      "level": "look",
+      "text": "src/child.rs:110 The fixed 50 ms polling sleep adds roughly 50 ms to every short-lived command that misses the initial poll, accumulating across sequential Git probes and repositories on every refresh."
+    },
+    {
+      "level": "look",
+      "text": "src/child.rs:153 The timeout test verifies the error and elapsed time but would still pass if both kill and reap were removed, leaving the central cleanup guarantee untested."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798452842,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
