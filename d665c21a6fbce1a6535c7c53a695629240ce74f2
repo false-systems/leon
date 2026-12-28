@@ -1,0 +1,30 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "d665c21a6fbce1a6535c7c53a695629240ce74f2",
+  "head": "17e407d258445fc33637283910809c8d9bec9f31",
+  "base": "f9519b2f02d8a4071e7fe0cf7132d4284c1b9c8b",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/child.rs:453 The new test exercises only `set_nonblocking`, so removing the cleanup call from `wait_bounded` would leave the original child leak undetected."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798453287,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "d5dd4eda6bde6bfd5f399db5232798a03383090b"
+}
