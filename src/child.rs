@@ -88,10 +88,13 @@ fn drain_capped(
         let mut bytes = Vec::new();
         let mut piece = [0u8; 64 * 1024];
         let result = loop {
-            // Read only the remaining allowance (cap + 1 - held), so the
-            // drain never holds more than cap + 1 bytes however large a
-            // single read could return (review round 3, look).
+            // Read only the remaining allowance (cap + 1 - held), and
+            // reserve exactly that much: Vec's geometric growth would
+            // otherwise double the allocation to 2x cap when the overflow
+            // byte is appended, so the claimed memory bound would not
+            // hold (review rounds 3 and 4, look).
             let want = (cap + 1 - bytes.len()).min(piece.len());
+            bytes.reserve_exact(want);
             match from.read(&mut piece[..want]) {
                 Ok(0) => break Ok(bytes),
                 Ok(n) => {
@@ -174,10 +177,17 @@ pub(crate) fn wait_bounded(
         .stderr
         .take()
         .ok_or_else(|| format!("{who}'s stderr is piped"))?;
+    // The child is already spawned at this point: a failed setup must
+    // not return through `?` and leave it running without a deadline and
+    // unreaped — stop it first (review round 4, blocking).
     #[cfg(unix)]
     {
-        set_nonblocking(stdout.as_raw_fd(), who)?;
-        set_nonblocking(stderr.as_raw_fd(), who)?;
+        if let Err(error) = set_nonblocking(stdout.as_raw_fd(), who)
+            .and_then(|()| set_nonblocking(stderr.as_raw_fd(), who))
+        {
+            stop(&mut child);
+            return Err(error);
+        }
     }
     let over = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
@@ -427,5 +437,22 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// LEON-PROC review round 4 (blocking): a failed non-blocking setup
+    /// is said, and wait_bounded stops and reaps the already-spawned
+    /// child on that path instead of returning through `?` and leaving
+    /// it running without a deadline. The error path is vectored here
+    /// with a bad descriptor; the end-to-end composition cannot be
+    /// vectored by closing a live pipe's fd behind std's back — Rust's
+    /// IO-safety runtime aborts the process on an owned descriptor
+    /// closed twice — so the composition rests on stop() itself, which
+    /// the hang, flood and descendant vectors exercise.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_nonblocking_setup_is_said() {
+        let error = set_nonblocking(-1, "sh").unwrap_err();
+        assert!(error.contains("fcntl"), "{error}");
+        assert!(error.contains("said"), "{error}");
     }
 }
