@@ -2,13 +2,16 @@
 //! external child leon starts gets a deadline and a per-stream output cap;
 //! on timeout or over-cap the child's whole process group is killed, the
 //! child reaped and the failure said — truncation is a visible gap, never
-//! a shorter answer taken as the whole. The group kill matters because
-//! leon is long-lived: a descendant holding a pipe open would otherwise
-//! leave a drain thread and two fds blocked past the deadline, leaked on
-//! every refresh (review round 1, blocking). Leon is a display tool, not
-//! a gate: callers degrade the display on the said error (a warning, a
-//! gap note, an absent row) rather than failing closed, exactly as they
-//! already degrade on a spawn failure.
+//! a shorter answer taken as the whole. Two mechanisms bound what a
+//! misbehaving child tree can hold, because leon is long-lived and a
+//! leak accumulates on every refresh: the group kill takes descendants
+//! down with the child, and the drains read non-blocking with their own
+//! deadline, so even a descendant that escaped the group (a new session)
+//! cannot hold a drain thread or an fd past the bound (review rounds 1
+//! and 2). Leon is a display tool, not a gate: callers degrade the
+//! display on the said error (a warning, a gap note, an absent row)
+//! rather than failing closed, exactly as they already degrade on a
+//! spawn failure.
 
 use std::io::Read;
 use std::process::{Child, Command, Output, Stdio};
@@ -16,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -25,36 +30,74 @@ pub(crate) const OUTPUT_CAP: usize = 1 << 20;
 /// Deadline for external children (10 s, ratified 2026-12-28).
 pub(crate) const CHILD_WAITS: Duration = Duration::from_secs(10);
 
-/// What a capped drain hands back: the bytes read, or the over-cap say.
+/// What a capped drain hands back: the bytes read, or the say.
 type Arriving = mpsc::Receiver<Result<Vec<u8>, String>>;
 
-/// Drain `from` on a thread of its own, reading at most `cap + 1` bytes.
-/// Past the cap the flag is set so the wait loop can kill the child
-/// promptly instead of waiting out the deadline against a full pipe, and
-/// the result is the over-cap say.
+/// Put a pipe read end into non-blocking mode so its drain can give up
+/// at the deadline even while something still holds the write end
+/// (review round 2, look): a blocked read cannot be interrupted from
+/// outside, but a non-blocking one returns WouldBlock and the drain
+/// loop can stop itself. No libc crate — two foreign calls, the
+/// journal.rs pattern.
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x4;
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0x800;
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    if flags >= 0 {
+        let _ = unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) };
+    }
+}
+
+/// Drain `from` on a thread of its own, reading at most `cap` bytes and
+/// giving up at `deadline`. Past the cap the flag is set so the wait loop
+/// can kill the child promptly instead of waiting out the deadline
+/// against a full pipe, and the result is the over-cap say. On unix the
+/// read end is non-blocking (set by the caller), so a writer that keeps
+/// the pipe open past the deadline — a descendant that escaped the group
+/// kill — cannot hold this thread or its fd past the bound either: the
+/// loop sees WouldBlock, checks the deadline and stops itself (review
+/// round 2, look).
 fn drain_capped(
     mut from: impl Read + Send + 'static,
     cap: usize,
     over: Arc<AtomicBool>,
     who: String,
+    deadline: Instant,
 ) -> Arriving {
     let (done, result) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let read = from
-            .by_ref()
-            .take(cap as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("{who}: reading its output: {error}"));
-        let result = match read {
-            Ok(_) if bytes.len() > cap => {
-                over.store(true, Ordering::SeqCst);
-                Err(format!(
-                    "{who} wrote more than {cap} bytes on a stream; stopped and said"
-                ))
+        let mut piece = [0u8; 64 * 1024];
+        let result = loop {
+            match from.read(&mut piece) {
+                Ok(0) => break Ok(bytes),
+                Ok(n) => {
+                    bytes.extend_from_slice(&piece[..n]);
+                    if bytes.len() > cap {
+                        over.store(true, Ordering::SeqCst);
+                        break Err(format!(
+                            "{who} wrote more than {cap} bytes on a stream; stopped and said"
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break Err(format!(
+                            "{who}'s output did not finish within the bound; said as a gap"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => break Err(format!("{who}: reading its output: {error}")),
             }
-            Ok(_) => Ok(bytes),
-            Err(error) => Err(error),
         };
         // The receiver is gone when the wait was given up: nothing to tell.
         let _ = done.send(result);
@@ -74,11 +117,11 @@ fn collect(result: &Arriving, deadline: Instant, who: &str) -> Result<Vec<u8>, S
 }
 
 /// Stop `child` and its whole process group, then reap it. The group
-/// kill is what bounds the drain threads' lifetime: a descendant holding
-/// a pipe open dies with the group, the pipe reaches EOF and the readers
-/// finish instead of leaking a thread and two fds per give-up (LEON-PROC
-/// review round 1, blocking). A descendant that moved itself to another
-/// process group escapes the group kill; that residual is documented.
+/// kill takes descendants down with the child so the pipes reach EOF and
+/// the readers finish (review round 1, blocking). A descendant that
+/// moved itself to another process group escapes the kill and survives
+/// as a process; the non-blocking drains still bound our own threads and
+/// fds at the deadline (review round 2, look).
 #[cfg(unix)]
 fn stop(child: &mut Child) {
     unsafe extern "C" {
@@ -116,10 +159,16 @@ pub(crate) fn wait_bounded(
         .stderr
         .take()
         .ok_or_else(|| format!("{who}'s stderr is piped"))?;
+    #[cfg(unix)]
+    {
+        set_nonblocking(stdout.as_raw_fd());
+        set_nonblocking(stderr.as_raw_fd());
+    }
     let over = Arc::new(AtomicBool::new(false));
-    let reader = drain_capped(stdout, cap, over.clone(), who.to_string());
-    let said = drain_capped(stderr, cap, over.clone(), who.to_string());
     let started = Instant::now();
+    let deadline = started + waits;
+    let reader = drain_capped(stdout, cap, over.clone(), who.to_string(), deadline);
+    let said = drain_capped(stderr, cap, over.clone(), who.to_string(), deadline);
     // Poll with a short backoff: a flat 50 ms sleep would add up to 50 ms
     // to every short-lived probe, and leon runs many sequentially on each
     // refresh (review round 1, look).
@@ -149,7 +198,6 @@ pub(crate) fn wait_bounded(
     // The same deadline covers reading what it printed: a process it
     // started may hold the pipes open after it ended. When that happens
     // the group is stopped so the readers see EOF and finish.
-    let deadline = started + waits;
     let stdout = match collect(&reader, deadline, who) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -293,5 +341,76 @@ mod tests {
         let _ = std::fs::remove_file(&pidfile);
         assert_reaped(direct);
         assert_dead(descendant);
+    }
+
+    /// LEON-PROC review round 2 (look): the same descendant, but the
+    /// shell exits at once — the wait loop sees the exit immediately and
+    /// it is the post-exit drain deadline that fires, so this vector
+    /// exercises the post-exit `stop` calls the other vector cannot
+    /// (there the shell is still alive at the bound). Removing those
+    /// calls leaves the sleep alive and this test fails.
+    #[test]
+    fn a_descendant_holding_the_pipes_after_the_child_exited_is_stopped() {
+        let pidfile =
+            std::env::temp_dir().join(format!("leon-child-tree-exited-{}", std::process::id()));
+        let script = format!("sleep 60 & echo $! > {}; exec true", pidfile.display());
+        let child = spawned(&["-c", &script]);
+        let direct = child.id();
+        let started = Instant::now();
+        let error = wait_bounded(child, "sh", Duration::from_secs(1), OUTPUT_CAP).unwrap_err();
+        assert!(
+            error.contains("bound") || error.contains("holds its output"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the bound held, in {:?}",
+            started.elapsed()
+        );
+        let descendant: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        assert_reaped(direct);
+        assert_dead(descendant);
+    }
+
+    /// LEON-PROC review round 2 (look): the drain gives up at its own
+    /// deadline while a writer still holds the pipe open — the escaped-
+    /// descendant case the group kill cannot reach. A blocking read
+    /// would hang here forever; the deadline check removed, the drain
+    /// loops on WouldBlock forever and this test fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_drain_gives_up_at_its_deadline_while_a_writer_holds_the_pipe() {
+        let mut command = Command::new("sh");
+        command.process_group(0);
+        let mut child = command
+            .args(["-c", "exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        set_nonblocking(stdout.as_raw_fd());
+        let over = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let arriving = drain_capped(stdout, OUTPUT_CAP, over, "sh".to_string(), deadline);
+        let started = Instant::now();
+        let result = arriving
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the drain answers at its deadline");
+        let error = result.unwrap_err();
+        assert!(error.contains("did not finish within the bound"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the drain bound held, in {:?}",
+            started.elapsed()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
