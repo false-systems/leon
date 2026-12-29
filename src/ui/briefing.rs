@@ -224,7 +224,20 @@ impl Leon {
                             // lines, never a verdict.
                             let pr_lines: Vec<Vec<String>> = paths
                                 .iter()
-                                .map(|(_, path)| crate::pr_status::lines(path))
+                                .enumerate()
+                                .map(|(i, (_, path))| {
+                                    // The row displays the branch
+                                    // Brief::read captured; where the
+                                    // checkout moved during the refresh,
+                                    // the lines say unknown rather than
+                                    // answer for another branch.
+                                    let expected = data
+                                        .repos
+                                        .get(i)
+                                        .map(|r| r.branch.as_str())
+                                        .filter(|b| !b.is_empty());
+                                    crate::pr_status::lines(path, expected)
+                                })
                                 .collect();
                             debug_assert_eq!(pr_lines.len(), data.repos.len());
                             (data, pr_lines)

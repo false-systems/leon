@@ -18,6 +18,10 @@
 //!   sykli — is said as unknown, never assumed absent: one line
 //!   `PR state: unknown (…)` where detection failed, unknown states
 //!   where the record did not validate;
+//! - the checkout moved between the history capture and this read (the
+//!   row displays another branch than the one observed): said unknown
+//!   with "refresh again", never a verdict for a branch the row does
+//!   not display;
 //! - `sykli status --pr` unreadable, failed, or not validating as
 //!   `sykli-status-pr.v1`: every state reads unknown, never a verdict — a
 //!   verdict, including `fine`, is displayed only from a record that
@@ -150,8 +154,20 @@ pub enum CiState {
 
 /// The PR context of the branch checked out at `path`, or `None` where
 /// there is nothing to ask about. Every read is bounded.
-fn read(path: &Path) -> Option<PrContext> {
-    read_with(path, &mut local("gh", path), &mut local("sykli", path))
+///
+/// `expected_branch` is the branch the row displays, captured when
+/// Brief::read collected the checkout's history. The PR pass re-reads
+/// the branch afterwards, so a switch during the refresh could otherwise
+/// attach another branch's verdict to the displayed tip; where the
+/// checkout no longer matches, the context says unknown (the same
+/// "refresh again" vocabulary brief.rs uses for this race).
+fn read(path: &Path, expected_branch: Option<&str>) -> Option<PrContext> {
+    read_with(
+        path,
+        &mut local("gh", path),
+        &mut local("sykli", path),
+        expected_branch,
+    )
 }
 
 /// The cockpit's PR lines for the checkout at `path`: the headline first,
@@ -159,8 +175,8 @@ fn read(path: &Path) -> Option<PrContext> {
 /// an observed detached HEAD, or no open PR. Composed only by the desktop
 /// cockpit's Express refresh; the offline Linux reporter never calls this
 /// and makes no network read.
-pub fn lines(path: &Path) -> Vec<String> {
-    compose(read(path))
+pub fn lines(path: &Path, expected_branch: Option<&str>) -> Vec<String> {
+    compose(read(path, expected_branch))
 }
 
 /// The display lines of one composed context (pure, pinned by tests).
@@ -176,7 +192,12 @@ fn compose(context: Option<PrContext>) -> Vec<String> {
 /// As [`read`], with the `gh` and `sykli` commands built by the caller —
 /// so a test can put fake programs on the answer path and log the argv
 /// they were given.
-fn read_with(path: &Path, gh: &mut Command, sykli: &mut Command) -> Option<PrContext> {
+fn read_with(
+    path: &Path,
+    gh: &mut Command,
+    sykli: &mut Command,
+    expected_branch: Option<&str>,
+) -> Option<PrContext> {
     let branch = match current_branch(path) {
         Ok(Some(branch)) => branch,
         // An observed detached HEAD: silent absence.
@@ -185,6 +206,17 @@ fn read_with(path: &Path, gh: &mut Command, sykli: &mut Command) -> Option<PrCon
         // unknown, never assumed absent.
         Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
     };
+    // The row displays the branch Brief::read captured; where the
+    // checkout moved during the refresh, these lines would answer for
+    // another branch than the one displayed — say unknown, never guess.
+    if let Some(expected) = expected_branch
+        && !expected.is_empty()
+        && expected != branch
+    {
+        return Some(PrContext::Unknown(one_line(&format!(
+            "the checkout moved from {expected} to {branch} during the read; refresh again"
+        ))));
+    }
     let (git_dir, common_dir) = match git_dirs(path) {
         Ok(dirs) => dirs,
         Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
@@ -2036,10 +2068,11 @@ mod tests {
         root: &Path,
         gh: Option<PathBuf>,
         sykli: Option<PathBuf>,
+        expected: Option<&str>,
     ) -> Option<PrContext> {
         let mut gh_cmd = Command::new(gh.unwrap_or_else(|| dir.join("gh-missing")));
         let mut sykli_cmd = Command::new(sykli.unwrap_or_else(|| dir.join("sykli-missing")));
-        read_with(root, &mut gh_cmd, &mut sykli_cmd)
+        read_with(root, &mut gh_cmd, &mut sykli_cmd, expected)
     }
 
     #[test]
@@ -2054,7 +2087,7 @@ mod tests {
             include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
             "",
         );
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli));
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), None);
         let status = match found {
             Some(PrContext::Open(status)) => status,
             other => panic!("expected an open PR, got {other:?}"),
@@ -2086,7 +2119,7 @@ mod tests {
         let dir = temp_dir("absent");
         // No GitHub remote in the config.
         let root = git_repo(&dir, "[core]\n\tbare = false\n", false);
-        assert_eq!(read_e2e(&dir, &root, None, None), None);
+        assert_eq!(read_e2e(&dir, &root, None, None, None), None);
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
         // A scope remote observed not to be GitHub.
         let root = git_repo(
@@ -2094,11 +2127,11 @@ mod tests {
             "[remote \"origin\"]\n\turl = /local/path.git\n",
             false,
         );
-        assert_eq!(read_e2e(&dir, &root, None, None), None);
+        assert_eq!(read_e2e(&dir, &root, None, None, None), None);
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
         // A detached HEAD names no branch — an OBSERVED absence.
         let root = git_repo(&dir, REMOTE_CONFIG, true);
-        assert_eq!(read_e2e(&dir, &root, None, None), None);
+        assert_eq!(read_e2e(&dir, &root, None, None, None), None);
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
         // The helper distinguishes the observed detach from a failed read.
         assert_eq!(current_branch(&root).unwrap(), None);
@@ -2112,7 +2145,7 @@ mod tests {
         // the way an observed detached HEAD is.
         let root = dir.join("plain");
         fs::create_dir_all(&root).unwrap();
-        let found = read_e2e(&dir, &root, None, None);
+        let found = read_e2e(&dir, &root, None, None, None);
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected unknown, got {other:?}"),
@@ -2125,6 +2158,41 @@ mod tests {
         // …while a real repo on a branch reads its branch.
         let root = git_repo(&dir, REMOTE_CONFIG, false);
         assert_eq!(current_branch(&root).unwrap().as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn a_checkout_that_moved_during_the_read_says_unknown() {
+        let dir = temp_dir("moved");
+        let root = git_repo(&dir, REMOTE_CONFIG, false);
+        // The row displays branch "main", but the checkout is on "work":
+        // the lines must not answer for another branch than the one
+        // displayed — said unknown, and gh is never asked.
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let found = read_e2e(&dir, &root, Some(gh), None, Some("main"));
+        let reason = match found {
+            Some(PrContext::Unknown(reason)) => reason,
+            other => panic!("expected unknown, got {other:?}"),
+        };
+        assert!(reason.contains("moved from main to work"), "{reason}");
+        assert!(reason.contains("refresh again"), "{reason}");
+        assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
+        // …and where the branch matches the displayed one, the read
+        // proceeds end to end.
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let sykli = fake_program(
+            &dir,
+            "sykli",
+            0,
+            include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
+            "",
+        );
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), Some("work"));
+        assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
+        // No expectation (the row could not confirm a branch): the read
+        // proceeds on the branch it observes.
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let found = read_e2e(&dir, &root, Some(gh), None, None);
+        assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
     }
 
     #[test]
@@ -2161,11 +2229,11 @@ mod tests {
         let root = git_repo(&dir, REMOTE_CONFIG, false);
         // An empty answer.
         let gh = fake_program(&dir, "gh", 0, "[]", "");
-        assert_eq!(read_e2e(&dir, &root, Some(gh), None), None);
+        assert_eq!(read_e2e(&dir, &root, Some(gh), None, None), None);
         assert!(argv_of(&dir, "sykli").is_none(), "sykli was asked");
         // A fork's PR with the same branch name.
         let gh = fake_program(&dir, "gh", 0, &gh_answer(11, "someone-else", "leon"), "");
-        assert_eq!(read_e2e(&dir, &root, Some(gh), None), None);
+        assert_eq!(read_e2e(&dir, &root, Some(gh), None, None), None);
         assert!(argv_of(&dir, "sykli").is_none(), "sykli was asked");
     }
 
@@ -2174,7 +2242,7 @@ mod tests {
         let dir = temp_dir("ghfail");
         let root = git_repo(&dir, REMOTE_CONFIG, false);
         let gh = fake_program(&dir, "gh", 1, "", "auth required\n");
-        let found = read_e2e(&dir, &root, Some(gh), None);
+        let found = read_e2e(&dir, &root, Some(gh), None, None);
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected the one unknown line, got {other:?}"),
@@ -2185,7 +2253,7 @@ mod tests {
         // An unverifiable scope says unknown WITHOUT asking gh.
         let dir = temp_dir("ghfailinclude");
         let root = git_repo(&dir, "[include]\n\tpath = /dev/null\n", false);
-        let found = read_e2e(&dir, &root, None, None);
+        let found = read_e2e(&dir, &root, None, None, None);
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected unknown, got {other:?}"),
@@ -2201,7 +2269,7 @@ mod tests {
         let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
         // sykli fails: the PR is still shown, every state unknown.
         let sykli = fake_program(&dir, "sykli", 2, "", "status: no document\n");
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli));
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), None);
         let status = match found {
             Some(PrContext::Open(status)) => status,
             other => panic!("expected an open PR, got {other:?}"),
@@ -2238,7 +2306,7 @@ mod tests {
             include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
             "",
         );
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli));
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), None);
         assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
         assert!(
             argv_of(&dir, "gh")
