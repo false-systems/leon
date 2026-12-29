@@ -3,8 +3,12 @@
 [Back to Leon](../README.md) · [Now](#now) · [Express](#express) · [History](#history) · [Controls](#controls)
 
 A native Linux and macOS window onto work recorded by Toimija, Sykli, Vessa and Ohjaa.
-Leon reads local events, not conversations. No network, server or background
-service. An event is not a proof or a permission.
+Leon reads local events, not conversations. No server or background service.
+One bounded exception: the Express refresh asks `gh` once for the checked-out
+branch's open pull request and `sykli status --pr` once for its standing, only
+where the checkout's own Git config names a GitHub remote — read-only, 10 s
+bounded, nothing written, and said as unknown where a read fails. The Linux
+report command makes no network read. An event is not a proof or a permission.
 
 ## Open
 
@@ -154,11 +158,11 @@ when a task changed before it started watching.
 **Express** shows a graph. Read left to right: recent change → repository
 and pull request → recorded checks and review → outcome. Select a row to
 see the branch tip's subject, when available, and open individual events.
-When the checked-out branch has an open pull request, where it stands
-toward landing (review, gate, CI, what still blocks) shows on the row's
-detail and as one line in the checkouts lane, read from `sykli status
---pr`; where nothing can be read it says unknown, never a verdict, and
-where there is no open PR it says nothing.
+When the checked-out branch has an open pull request, the checkouts lane names
+it in one line (or says unknown where a read failed), and the Express row's
+detail shows where it stands toward landing — review, gate, CI, what still
+blocks — read from `sykli status --pr`. Where there is no open PR, both say
+nothing; a verdict appears only from a record that validated.
 When a launch has a shared work ID, Express groups the tagged events first,
 one row per store, newest work first. Expand a title for its full ID and
 **All events**. To continue in a different session or on another laptop:

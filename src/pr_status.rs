@@ -11,11 +11,13 @@
 //!   review, gate and CI states from the producer's document.
 //!
 //! Fail-closed vocabulary (absent ≠ empty ≠ unreadable ≠ unknown):
-//! - no GitHub remote in the clone's config, a detached HEAD, or an empty
-//!   answer (no open PR for the branch): silent absence — [`read`]
-//!   returns `None` and no block renders;
-//! - `gh` not installed, killed at the bound, failing, or answering
-//!   unreadably: one said line, `PR state: unknown (…)`;
+//! - no GitHub remote in the clone's config, an OBSERVED detached HEAD
+//!   (git says HEAD is not a symbolic ref), or an empty answer (no open
+//!   PR for the branch): silent absence — no line renders;
+//! - a read that fails, times out or answers unreadably — git, `gh` or
+//!   sykli — is said as unknown, never assumed absent: one line
+//!   `PR state: unknown (…)` where detection failed, unknown states
+//!   where the record did not validate;
 //! - `sykli status --pr` unreadable, failed, or not validating as
 //!   `sykli-status-pr.v1`: every state reads unknown, never a verdict — a
 //!   verdict, including `fine`, is displayed only from a record that
@@ -37,10 +39,12 @@
 //! Every subprocess rides the same bounded runner as every other external
 //! read (10 s / 1 MiB per stream, kill + reap + said — LEON-PROC,
 //! `src/child.rs` through `src/local.rs`). Projection-only: the read
-//! writes nothing, fetches nothing, posts nothing. The composed context
-//! rides the on-demand Express refresh inside `Brief::read()` and renders
-//! on the repo's own row (the Express leg detail and the checkouts lane);
-//! it never touches the branch-status proof, which stays the proof source.
+//! writes nothing, fetches nothing, posts nothing. The lines are composed
+//! at the on-demand Express refresh (`src/ui/briefing.rs`) — NOT inside
+//! `Brief::read()`, which the offline Linux reporter also runs and which
+//! must make no network read — and render on the repo's own row (the
+//! Express leg detail and the checkouts lane); the read never touches the
+//! branch-status proof, which stays the proof source.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -146,16 +150,45 @@ pub enum CiState {
 
 /// The PR context of the branch checked out at `path`, or `None` where
 /// there is nothing to ask about. Every read is bounded.
-pub fn read(path: &Path) -> Option<PrContext> {
+fn read(path: &Path) -> Option<PrContext> {
     read_with(path, &mut local("gh", path), &mut local("sykli", path))
+}
+
+/// The cockpit's PR lines for the checkout at `path`: the headline first,
+/// then the detail lines. Empty is the silent absence — no GitHub remote,
+/// an observed detached HEAD, or no open PR. Composed only by the desktop
+/// cockpit's Express refresh; the offline Linux reporter never calls this
+/// and makes no network read.
+pub fn lines(path: &Path) -> Vec<String> {
+    compose(read(path))
+}
+
+/// The display lines of one composed context (pure, pinned by tests).
+fn compose(context: Option<PrContext>) -> Vec<String> {
+    let Some(context) = context else {
+        return Vec::new();
+    };
+    let mut lines = vec![headline(&context)];
+    lines.extend(detail_lines(&context));
+    lines
 }
 
 /// As [`read`], with the `gh` and `sykli` commands built by the caller —
 /// so a test can put fake programs on the answer path and log the argv
 /// they were given.
 fn read_with(path: &Path, gh: &mut Command, sykli: &mut Command) -> Option<PrContext> {
-    let branch = current_branch(path)?;
-    let (git_dir, common_dir) = git_dirs(path)?;
+    let branch = match current_branch(path) {
+        Ok(Some(branch)) => branch,
+        // An observed detached HEAD: silent absence.
+        Ok(None) => return None,
+        // A read that failed, timed out or answered unreadably: said as
+        // unknown, never assumed absent.
+        Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
+    };
+    let (git_dir, common_dir) = match git_dirs(path) {
+        Ok(dirs) => dirs,
+        Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
+    };
     match github_remote(&git_dir, &common_dir, &branch) {
         // No GitHub remote in the clone's config: no PR can exist here —
         // silent absence, and no network read where none can answer.
@@ -187,26 +220,35 @@ fn read_with(path: &Path, gh: &mut Command, sykli: &mut Command) -> Option<PrCon
     }
 }
 
-/// The branch checked out at `path`, or `None` where HEAD is detached or
-/// cannot be read — silent absence either way: no branch names no PR.
-fn current_branch(path: &Path) -> Option<String> {
+/// The branch checked out at `path`. `Ok(None)` is an OBSERVED detached
+/// HEAD — `symbolic-ref -q` exits 1 exactly when HEAD is not a symbolic
+/// ref — and reads as silent absence. `Err` is a read that failed, timed
+/// out or answered unreadably: said as unknown, never assumed absent.
+fn current_branch(path: &Path) -> Result<Option<String>, String> {
     let out = local("git", path)
         .args(["symbolic-ref", "-q", "--short", "HEAD"])
         .output_bounded()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .map_err(|err| format!("cannot read the checked-out branch: {err}"))?;
+    match out.status.code() {
+        Some(0) => {
+            let branch = std::str::from_utf8(&out.stdout)
+                .map_err(|_| "git named the checked-out branch in unreadable text".to_string())?
+                .trim_end_matches(['\r', '\n']);
+            if branch.is_empty() {
+                return Err("git named no checked-out branch".to_string());
+            }
+            Ok(Some(branch.to_string()))
+        }
+        Some(1) => Ok(None),
+        _ => Err(format!("git symbolic-ref failed (exit {})", out.status)),
     }
-    let branch = std::str::from_utf8(&out.stdout)
-        .ok()?
-        .trim_end_matches(['\r', '\n']);
-    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 /// The worktree's own git dir and the clone's common dir, both absolute.
-/// `None` where git cannot name them — silent absence: no config files can
-/// be named, so no remote can be verified.
-fn git_dirs(path: &Path) -> Option<(PathBuf, PathBuf)> {
+/// `Err` where the read failed or answered unreadably — said as unknown:
+/// no config files can be named, so no remote can be verified, and
+/// absence is never assumed.
+fn git_dirs(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     let out = local("git", path)
         .args([
             "rev-parse",
@@ -215,17 +257,27 @@ fn git_dirs(path: &Path) -> Option<(PathBuf, PathBuf)> {
             "--git-common-dir",
         ])
         .output_bounded()
-        .ok()?;
+        .map_err(|err| format!("cannot name the git directory: {err}"))?;
     if !out.status.success() {
-        return None;
+        return Err(format!("git rev-parse failed (exit {})", out.status));
     }
-    let mut lines = std::str::from_utf8(&out.stdout).ok()?.lines();
-    let git = PathBuf::from(lines.next()?);
-    let common = PathBuf::from(lines.next()?);
+    let text = std::str::from_utf8(&out.stdout)
+        .map_err(|_| "git rev-parse answered in unreadable text".to_string())?;
+    let mut lines = text.lines();
+    let git = PathBuf::from(
+        lines
+            .next()
+            .ok_or_else(|| "git rev-parse named no git directory".to_string())?,
+    );
+    let common = PathBuf::from(
+        lines
+            .next()
+            .ok_or_else(|| "git rev-parse named no common directory".to_string())?,
+    );
     if lines.next().is_some() || !git.is_absolute() || !common.is_absolute() {
-        return None;
+        return Err("git rev-parse answered with unexpected paths".to_string());
     }
-    Some((git, common))
+    Ok((git, common))
 }
 
 /// What the clone's config says about a GitHub remote, read from the
@@ -2044,10 +2096,63 @@ mod tests {
         );
         assert_eq!(read_e2e(&dir, &root, None, None), None);
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
-        // A detached HEAD names no branch.
+        // A detached HEAD names no branch — an OBSERVED absence.
         let root = git_repo(&dir, REMOTE_CONFIG, true);
         assert_eq!(read_e2e(&dir, &root, None, None), None);
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
+        // The helper distinguishes the observed detach from a failed read.
+        assert_eq!(current_branch(&root).unwrap(), None);
+    }
+
+    #[test]
+    fn a_git_read_that_fails_says_unknown_never_silent_absence() {
+        let dir = temp_dir("gitfail");
+        // A plain directory that is not a Git repository: the branch read
+        // fails, and the failure is said as unknown — never assumed absent
+        // the way an observed detached HEAD is.
+        let root = dir.join("plain");
+        fs::create_dir_all(&root).unwrap();
+        let found = read_e2e(&dir, &root, None, None);
+        let reason = match found {
+            Some(PrContext::Unknown(reason)) => reason,
+            other => panic!("expected unknown, got {other:?}"),
+        };
+        assert!(reason.contains("symbolic-ref"), "{reason}");
+        assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
+        // The helpers say which read failed.
+        assert!(current_branch(&root).unwrap_err().contains("symbolic-ref"));
+        assert!(git_dirs(&root).unwrap_err().contains("rev-parse"));
+        // …while a real repo on a branch reads its branch.
+        let root = git_repo(&dir, REMOTE_CONFIG, false);
+        assert_eq!(current_branch(&root).unwrap().as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn the_cockpit_lines_are_the_headline_then_the_detail() {
+        // Silent absence composes no lines at all.
+        assert!(compose(None).is_empty());
+        // The one unknown line, and nothing under it.
+        assert_eq!(
+            compose(Some(PrContext::Unknown("gh failed".into()))),
+            ["PR state: unknown (gh failed)"]
+        );
+        // An open PR: headline first, then review, gate/CI and missing.
+        let record = record_from(&record_doc(), 11).unwrap();
+        let context = PrContext::Open(PrStatus {
+            number: 11,
+            branch: "work".into(),
+            title: "t".into(),
+            state: "open".into(),
+            status: StatusRead::Read(record),
+        });
+        assert_eq!(
+            compose(Some(context)),
+            [
+                "PR #11 work — open",
+                "review: fine @ e54aa2c (fresh) · 0 blocking · 2 look",
+                "gate: proven · CI: green",
+            ]
+        );
     }
 
     #[test]

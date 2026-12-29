@@ -23,14 +23,6 @@ pub struct Repo {
     pub approval: String,
     pub ahead: Option<u64>,
     pub changes: Vec<Change>,
-    /// WP-13 (leon#11): the open-PR status of the current branch, composed
-    /// from one bounded `gh` read and one bounded `sykli status --pr` read
-    /// (`src/pr_status.rs`, contract `sykli-status-pr.v1`). `None` is the
-    /// silent absence — no GitHub remote, a detached HEAD, or no open PR;
-    /// a failed read says unknown on the repo's own PR line, never a
-    /// verdict. Projection-only: it never touches the branch-status proof,
-    /// which stays the proof source.
-    pub pr: Option<crate::pr_status::PrContext>,
 }
 
 // Revision 2 owner choice for this local package: retain `partial proof`.
@@ -211,14 +203,6 @@ impl Brief {
                 let cs = crate::commit_status::read(path, name, &head.id);
                 apply_commit_status(&mut brief, &mut repo, name, cs);
             }
-            // WP-13 (leon#11): the open-PR status of the current branch.
-            // One bounded `gh pr list` read detects the PR, one bounded
-            // `sykli status --pr N --json` read composes its review, gate
-            // and CI (contract sykli-status-pr.v1). Silent absence where
-            // there is nothing to ask; a failed read says unknown on the
-            // repo's own PR line. Projection-only: the branch-status proof
-            // stays the proof source.
-            repo.pr = crate::pr_status::read(path);
             brief.repos.push(repo);
         }
         if paths.is_empty() {

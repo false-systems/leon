@@ -82,6 +82,13 @@ pub(super) struct State {
     pub(super) open_row: Option<usize>,
     checkouts: bool,
     data: Option<Brief>,
+    /// WP-13 (leon#11): the open-PR lines of each checkout, parallel to
+    /// `data.repos` by index — the headline first, then the detail lines;
+    /// empty per repo is the silent absence. Composed at the Express
+    /// refresh, NOT in Brief::read (which the offline Linux reporter also
+    /// runs and which must make no network read); empty for saved
+    /// reports. A failed read says unknown in the lines, never a verdict.
+    pr_lines: Vec<Vec<String>>,
     loading: bool,
     details: bool,
     focus: Focus,
@@ -97,6 +104,9 @@ impl State {
             Ok(laptop) => {
                 self.laptop = Some(laptop);
                 self.show_linux = true;
+                // A saved report carries no PR lines; the local ones must
+                // not render against its repos.
+                self.pr_lines.clear();
                 self.reset();
             }
             Err(msg) => {
@@ -127,6 +137,7 @@ impl State {
         self.show_linux = false;
         if !self.loading {
             self.data = None;
+            self.pr_lines.clear();
         }
     }
 }
@@ -198,12 +209,30 @@ impl Leon {
                 self.brief.loading = true;
                 let paths = self.library.checkouts.clone();
                 cx.spawn(async move |weak, cx| {
-                    let data = cx
+                    let (data, pr_lines) = cx
                         .background_executor()
-                        .spawn(async move { Brief::read(&paths) })
+                        .spawn(async move {
+                            let data = Brief::read(&paths);
+                            // WP-13 (leon#11): the cockpit composes the
+                            // open-PR status of each checked-out branch
+                            // here, at the refresh — not in Brief::read,
+                            // which the offline Linux reporter also runs
+                            // and which must make no network read. One
+                            // bounded `gh` read detects the PR, one bounded
+                            // `sykli status --pr` read composes its
+                            // standing; a failed read says unknown in the
+                            // lines, never a verdict.
+                            let pr_lines: Vec<Vec<String>> = paths
+                                .iter()
+                                .map(|(_, path)| crate::pr_status::lines(path))
+                                .collect();
+                            debug_assert_eq!(pr_lines.len(), data.repos.len());
+                            (data, pr_lines)
+                        })
                         .await;
                     let _ = weak.update(cx, |v, cx| {
                         v.brief.data = Some(data);
+                        v.brief.pr_lines = pr_lines;
                         v.brief.loading = false;
                         cx.notify();
                     });
@@ -436,6 +465,19 @@ impl Leon {
                 } else {
                     "Changes  →"
                 };
+                // WP-13 (leon#11): the open-PR status of the current
+                // branch, one said line — silent where there is no PR to
+                // ask about, unknown where a read failed. Saved reports
+                // carry none, and local lines never render against them.
+                let pr_line = (!linux)
+                    .then(|| {
+                        self.brief
+                            .pr_lines
+                            .get(i)
+                            .and_then(|lines| lines.first())
+                            .cloned()
+                    })
+                    .flatten();
                 let lane = rail::lane(
                     i,
                     data.repos.len(),
@@ -483,12 +525,7 @@ impl Leon {
                             )
                             .truncate(),
                         )
-                        // WP-13 (leon#11): the open-PR status of the current
-                        // branch, one said line — silent where there is no
-                        // PR to ask about, unknown where a read failed.
-                        .when_some(repo.pr.as_ref(), |s, pr| {
-                            s.child(label(crate::pr_status::headline(pr), MUTED).truncate())
-                        }),
+                        .when_some(pr_line, |s, line| s.child(label(line, MUTED).truncate())),
                 )
                 .id(("lane", i))
                 .cursor_pointer()

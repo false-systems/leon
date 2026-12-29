@@ -96,17 +96,6 @@ fn leg(data: &Brief, i: usize, j: usize) -> Leg {
     if let Some((_, reason)) = approval {
         detail.push_str(&format!("\n{reason}"));
     }
-    // WP-13 (leon#11): the open-PR status of the checked-out branch rides
-    // the same detail — said on the repo's own row, and a verdict only
-    // from a record that parsed and validated.
-    if j == 0
-        && let Some(pr) = &repo.pr
-    {
-        detail.push_str(&format!("\n{}", crate::pr_status::headline(pr)));
-        for line in crate::pr_status::detail_lines(pr) {
-            detail.push_str(&format!("\n{line}"));
-        }
-    }
     let (outcome, why) = if let Some(reason) = holds.iter().find(|s| {
         !matches!(
             **s,
@@ -812,6 +801,25 @@ pub(super) fn page(
         &view.data.events
     };
     let mut tasks = by_work(data, events, history);
+    // WP-13 (leon#11): the open-PR status of each checked-out branch rides
+    // its tip leg's detail — composed at the Express refresh
+    // (src/ui/briefing.rs), not in shared code, so the offline Linux
+    // reporter makes no network read. Local lines never render against a
+    // saved report. A verdict appears only from a record that parsed and
+    // validated; a failed read says unknown.
+    if !linux {
+        for task in &mut tasks {
+            for leg in &mut task.legs {
+                if let Some((i, 0)) = leg.checkout
+                    && let Some(lines) = state.pr_lines.get(i)
+                {
+                    for line in lines {
+                        leg.detail.push_str(&format!("\n{line}"));
+                    }
+                }
+            }
+        }
+    }
     if let Some(laptop) = &state.laptop {
         let other = if linux {
             &view.data.events
@@ -986,7 +994,6 @@ mod tests {
             proof: "proven".into(),
             status_known: true,
             ahead: Some(0),
-            pr: None,
             changes: vec![Change {
                 tree: "tree".into(),
                 id: "a".into(),
