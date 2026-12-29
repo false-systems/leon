@@ -135,7 +135,7 @@ fn basename_of(token: &str) -> Option<&str> {
 /// exceed the display cap), then an absolute path reduced to its
 /// basename — the same spelling the sykli v2 projector's `safe` closure
 /// uses (sykli `src/status.rs`, second adversarial review L1).
-fn safe_identifier(text: &str) -> String {
+pub(crate) fn safe_identifier(text: &str) -> String {
     let collapsed = scrub(text).split_whitespace().collect::<Vec<_>>().join(" ");
     basename_of(&collapsed).unwrap_or(&collapsed).to_owned()
 }
@@ -148,7 +148,7 @@ fn safe_identifier(text: &str) -> String {
 /// included — collapses to single spaces so one gap message can never
 /// occupy more than one display line (review look: preserved newlines let
 /// a single gap bypass the combined three-line cap).
-fn scrub_message(text: &str) -> String {
+pub(crate) fn scrub_message(text: &str) -> String {
     scrub(text)
         .split_whitespace()
         .map(|token| basename_of(token).unwrap_or(token))

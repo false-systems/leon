@@ -5,6 +5,8 @@ mod brief;
 mod child;
 #[path = "../src/commit_status.rs"]
 mod commit_status;
+#[path = "../src/pr_status.rs"]
+mod pr_status;
 #[path = "../src/local.rs"]
 mod local;
 #[path = "../src/raw.rs"]

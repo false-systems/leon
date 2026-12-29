@@ -482,7 +482,13 @@ impl Leon {
                                 MUTED,
                             )
                             .truncate(),
-                        ),
+                        )
+                        // WP-13 (leon#11): the open-PR status of the current
+                        // branch, one said line — silent where there is no
+                        // PR to ask about, unknown where a read failed.
+                        .when_some(repo.pr.as_ref(), |s, pr| {
+                            s.child(label(crate::pr_status::headline(pr), MUTED).truncate())
+                        }),
                 )
                 .id(("lane", i))
                 .cursor_pointer()

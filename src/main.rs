@@ -6,6 +6,7 @@ mod event;
 mod fonts;
 mod linux;
 mod local;
+mod pr_status;
 mod raw;
 mod store;
 #[cfg(test)]

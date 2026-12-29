@@ -96,6 +96,17 @@ fn leg(data: &Brief, i: usize, j: usize) -> Leg {
     if let Some((_, reason)) = approval {
         detail.push_str(&format!("\n{reason}"));
     }
+    // WP-13 (leon#11): the open-PR status of the checked-out branch rides
+    // the same detail — said on the repo's own row, and a verdict only
+    // from a record that parsed and validated.
+    if j == 0
+        && let Some(pr) = &repo.pr
+    {
+        detail.push_str(&format!("\n{}", crate::pr_status::headline(pr)));
+        for line in crate::pr_status::detail_lines(pr) {
+            detail.push_str(&format!("\n{line}"));
+        }
+    }
     let (outcome, why) = if let Some(reason) = holds.iter().find(|s| {
         !matches!(
             **s,
@@ -975,6 +986,7 @@ mod tests {
             proof: "proven".into(),
             status_known: true,
             ahead: Some(0),
+            pr: None,
             changes: vec![Change {
                 tree: "tree".into(),
                 id: "a".into(),
