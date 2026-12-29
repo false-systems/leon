@@ -1,5 +1,6 @@
 mod brief;
 mod child;
+mod commit_status;
 mod context;
 mod event;
 mod fonts;
