@@ -44,6 +44,42 @@ pub(crate) fn proof_reason(proof: &str) -> Option<Option<&'static str>> {
     }
 }
 
+/// Apply a commit-status cross-check result to a repo's display state
+/// (CL-02-L L-1…L-3). The branch-status document stays the proof source
+/// (L-1); the commit-status result can only make the display more
+/// conservative:
+///
+/// - `proof_unavailable` (L-2 unsupported schema, L-3 v2 `unknown` verdict
+///   or any `affects_current: true` gap) forces `repo.proof = "unknown"` —
+///   not a recognized `proof_reason` token, so the checks station renders
+///   Unknown, never green — and `status_known = false`, despite a readable
+///   branch verdict. Gap lines surface as warnings (L-5).
+/// - Warnings without `proof_unavailable` (non-current gaps, read issues)
+///   still mark `status_known = false`: missing coverage is said, never
+///   rendered as a clean result.
+/// - A clean result (recognized verdict, no gaps, no warnings) changes
+///   nothing.
+///
+/// Projection-only (L-4): this writes no occurrence file and no SQLite row.
+fn apply_commit_status(
+    brief: &mut Brief,
+    repo: &mut Repo,
+    name: &str,
+    cs: crate::commit_status::CommitStatus,
+) {
+    let had_warnings = !cs.warnings.is_empty();
+    brief.warnings.extend(cs.warnings);
+    if cs.proof_unavailable {
+        repo.proof = "unknown".into();
+        repo.status_known = false;
+        for line in &cs.gap_lines {
+            brief.warnings.push(format!("{name}: {line}"));
+        }
+    } else if had_warnings {
+        repo.status_known = false;
+    }
+}
+
 pub struct Change {
     pub stamp: String,
     pub id: String,
@@ -143,6 +179,17 @@ impl Brief {
             if let Some(report) = report {
                 brief.status(&mut repo, &report);
                 repo.status_known &= before == brief.warnings.len();
+            }
+            // CL-02-L L-1: cross-check the checked-out HEAD's commit status
+            // (`sykli status --commit HEAD --json`, dual-read v1 + shadow
+            // v2). The branch document stays the proof source; the
+            // commit-status document can only force "proof unavailable" +
+            // Unknown station (L-3) or add visible warnings (L-2, L-5) —
+            // never replace a readable branch proof. Projection-only
+            // (L-4): this read writes nothing; history stays readable.
+            if let Some(head) = repo.changes.first() {
+                let cs = crate::commit_status::read(path, name, &head.id);
+                apply_commit_status(&mut brief, &mut repo, name, cs);
             }
             brief.repos.push(repo);
         }
@@ -667,5 +714,99 @@ mod tests {
         assert_eq!(repo.ahead, None);
         assert!(repo.review.is_empty() && repo.approval.is_empty());
         assert!(!repo.status_known);
+    }
+
+    // CL-02-L L-3: a commit-status cross-check that forces proof
+    // unavailable overrides a readable branch proof — Unknown station,
+    // never green — and surfaces the gap lines as warnings (L-5).
+    #[test]
+    fn commit_status_unavailable_forces_unknown_despite_readable_branch_proof() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            proof: "proven".into(),
+            status_known: true,
+            ..checkout("aaa")
+        };
+        let cs = crate::commit_status::CommitStatus {
+            proof_unavailable: true,
+            gap_lines: vec!["unreadable_journal (clone-unknown) · run abc".into()],
+            warnings: vec![],
+        };
+        apply_commit_status(&mut b, &mut repo, "demo", cs);
+        assert_eq!(repo.proof, "unknown");
+        assert!(!repo.status_known);
+        assert_eq!(
+            b.warnings,
+            ["demo: unreadable_journal (clone-unknown) · run abc"]
+        );
+        // "unknown" is not a recognized proof_reason token: the checks
+        // station renders Unknown, and proof_reason returns None.
+        assert_eq!(proof_reason(&repo.proof), None);
+    }
+
+    // CL-02-L L-3: non-current gaps stay warnings and mark the status not
+    // fully known, but do NOT override a readable branch proof.
+    #[test]
+    fn commit_status_non_current_warnings_do_not_override_branch_proof() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            proof: "proven".into(),
+            status_known: true,
+            ..checkout("aaa")
+        };
+        let cs = crate::commit_status::CommitStatus {
+            proof_unavailable: false,
+            gap_lines: vec![],
+            warnings: vec!["demo: unreadable_receipt (tree) · record r.json".into()],
+        };
+        apply_commit_status(&mut b, &mut repo, "demo", cs);
+        assert_eq!(repo.proof, "proven");
+        assert!(!repo.status_known);
+        assert_eq!(
+            b.warnings,
+            ["demo: unreadable_receipt (tree) · record r.json"]
+        );
+    }
+
+    // CL-02-L L-1: a clean commit-status cross-check changes nothing —
+    // the branch-status proof stands.
+    #[test]
+    fn commit_status_clean_result_leaves_branch_proof_untouched() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            proof: "proven".into(),
+            status_known: true,
+            ..checkout("aaa")
+        };
+        let cs = crate::commit_status::CommitStatus::default();
+        apply_commit_status(&mut b, &mut repo, "demo", cs);
+        assert_eq!(repo.proof, "proven");
+        assert!(repo.status_known);
+        assert!(b.warnings.is_empty());
+    }
+
+    // CL-02-L L-2: a commit-status read failure (cannot run sykli) forces
+    // proof unavailable even when the branch proof was readable.
+    #[test]
+    fn commit_status_read_failure_forces_unknown() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            proof: "proven".into(),
+            status_known: true,
+            ..checkout("aaa")
+        };
+        let cs = crate::commit_status::CommitStatus {
+            proof_unavailable: true,
+            gap_lines: vec![],
+            warnings: vec!["demo: cannot run sykli status --commit: …".into()],
+        };
+        apply_commit_status(&mut b, &mut repo, "demo", cs);
+        assert_eq!(repo.proof, "unknown");
+        assert!(!repo.status_known);
+        assert_eq!(b.warnings, ["demo: cannot run sykli status --commit: …"]);
     }
 }

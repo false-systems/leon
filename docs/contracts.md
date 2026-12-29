@@ -44,6 +44,7 @@ would be a separate owner decision.
 | Read | Contract | Where | Pin |
 | --- | --- | --- | --- |
 | `sykli status --json` | `sykli-branch-status.v1` (E-02) | `src/brief.rs:106-112` | schema filter `src/brief.rs:199` |
+| `sykli status --commit HEAD --json` | `sykli-commit-status.v1` + shadow `sykli-commit-status.v2` (E-03/E-04, CL-02-L L-1) | `src/commit_status.rs` `read()`, wired into `Brief::read()` | per-document exact allowlist `src/commit_status.rs` `evaluate()`; unsupported schema → warning + proof unavailable (L-2) |
 | `sykli status --run ID --json` | `sykli-run-status.v1` (E-05) | `src/ui/live/checks.rs:56-66` | schema check `src/ui/live/checks.rs:10`; `.v2` refused (test `:375`) |
 | `ohjaa review --list --json` | `ohjaa-pending.v1` (E-13) | `src/brief.rs:155-161` | schema filter `src/brief.rs:199` |
 | `toimija sessions --json` | unversioned → `toimija-sessions.v1` (E-11) | `src/ui/live.rs:360-376` | dual-read gate `src/ui/live.rs:315-328` (§4) |
@@ -104,12 +105,22 @@ still needs the dual-read window the D-10 rule requires.
 ## 5. OQ-10 verification report — Leon's read of `sykli-commit-status.v2`
 
 Read-only verification, 28 December 2026, against leon `51257a1` and sykli
-`6de7edc`. **Leon has no `sykli-commit-status` read at all**: no
-`sykli status --commit` invocation exists anywhere in `src/`, `linux/`,
-`tests/` or `docs/` (grep-verified). Leon's only Sykli document reads are
-`sykli-branch-status.v1` and `sykli-run-status.v1` (§2). The register's
-E-03/E-04 note that "toimija and leon dual-read is not verified" resolves
-for Leon as: there is nothing to dual-read.
+`6de7edc`. **At that point Leon had no `sykli-commit-status` read at all**:
+no `sykli status --commit` invocation existed anywhere in `src/`, `linux/`,
+`tests/` or `docs/` (grep-verified). **Updated 2026-12-29 (CL-02-L, L-1…L-5,
+owner-authorized):** `src/commit_status.rs` now adds exactly that read as a
+cross-check on the branch-status proof — document-level dual-read of
+`sykli-commit-status.v1` + shadow `sykli-commit-status.v2` (L-6: no raw CL-01
+envelope parsing), per-document exact allowlist with fail-closed version
+negotiation (L-2), verdict mapping where a v2 `unknown` or any
+`evidence_gaps[]` entry with `affects_current: true` forces "proof
+unavailable" + Unknown station despite a readable branch verdict (L-3),
+projection-only (L-4: no occurrence-file or SQLite writes), gap text with
+safe identifiers only, max 3 lines + "+N more", terminal controls scrubbed
+(L-5). The branch-status v1 document remains the proof source (L-1); the
+historical `sdlc.*` v1 contract is unchanged (L-7). The read rides the
+on-demand Express refresh inside `Brief::read()` (L-10) through the same
+bounded child runner (10 s / 1 MiB, LEON-PROC).
 
 The one coupling to a commit-status default switch is indirect:
 `sykli-branch-status.v1`'s per-branch `proof` is the verdict `status
