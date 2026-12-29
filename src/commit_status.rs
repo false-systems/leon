@@ -103,8 +103,11 @@ fn scrub(text: &str) -> String {
 fn basename_of(token: &str) -> Option<&str> {
     let rest = token.trim_start_matches(['"', '\'', '`', '(', '[', '{']);
     // A key=value prefix: strip only when the key contains no '/' (so a
-    // path segment that happens to contain '=' is not mangled).
-    let rest = match rest.rsplit_once('=') {
+    // path segment that happens to contain '=' is not mangled). Split at
+    // the FIRST '=' (review look: rsplit_once left the key holding a
+    // path when the value itself contained '=', as in
+    // path=/Users/yair/private/file=1).
+    let rest = match rest.split_once('=') {
         Some((key, value)) if !key.contains('/') && !value.is_empty() => value,
         _ => rest,
     };
@@ -132,18 +135,16 @@ fn safe_identifier(text: &str) -> String {
 /// controls removed, and any whitespace-delimited token reading as an
 /// absolute path reduced to its basename. The v2 producer already
 /// sanitizes paths from messages; this is consumer-side defense in depth
-/// against a forged or buggy producer. Line structure is preserved.
+/// against a forged or buggy producer. All whitespace — newlines and tabs
+/// included — collapses to single spaces so one gap message can never
+/// occupy more than one display line (review look: preserved newlines let
+/// a single gap bypass the combined three-line cap).
 fn scrub_message(text: &str) -> String {
     scrub(text)
-        .split('\n')
-        .map(|line| {
-            line.split_whitespace()
-                .map(|token| basename_of(token).unwrap_or(token))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .split_whitespace()
+        .map(|token| basename_of(token).unwrap_or(token))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join(" ")
 }
 
 /// One v2 `evidence_gaps[]` entry as a display line (L-5): the ratified
@@ -603,6 +604,9 @@ mod tests {
             ("\"/Users/yair/secret/path\"", "path"),
             ("'/etc/passwd'", "passwd"),
             ("path=/Users/yair/secret", "secret"),
+            // Review look: a value containing '=' must not leave the
+            // absolute path intact (rsplit_once made the key hold a path).
+            ("path=/Users/yair/private/file=1", "file=1"),
             ("`/foo/bar`", "bar"),
             ("(/a/b/c)", "c"),
             // Non-path tokens pass through unchanged.
@@ -758,6 +762,9 @@ mod tests {
             scrub_message("records/00000000000000000001.json: expected value"),
             "records/00000000000000000001.json: expected value"
         );
-        assert_eq!(scrub_message("a\nb"), "a\nb");
+        // Newlines collapse to single spaces (review look: preserved
+        // newlines let one gap occupy many display lines).
+        assert_eq!(scrub_message("a\nb"), "a b");
+        assert_eq!(scrub_message("line1\nline2\nline3"), "line1 line2 line3");
     }
 }
