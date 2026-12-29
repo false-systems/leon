@@ -152,21 +152,27 @@ pub enum CiState {
     Unknown,
 }
 
+/// What the row displays, captured when Brief::read collected the
+/// checkout's history: the confirmed branch, or — where the branch
+/// report could not confirm one — the displayed tip's OID. The PR pass
+/// re-reads the checkout afterwards, so a switch during the refresh
+/// could otherwise attach another branch's verdict to the displayed
+/// tip; where the checkout no longer matches, the lines say unknown
+/// (the same "refresh again" vocabulary brief.rs uses for this race).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Displayed<'a> {
+    pub branch: Option<&'a str>,
+    pub head: Option<&'a str>,
+}
+
 /// The PR context of the branch checked out at `path`, or `None` where
 /// there is nothing to ask about. Every read is bounded.
-///
-/// `expected_branch` is the branch the row displays, captured when
-/// Brief::read collected the checkout's history. The PR pass re-reads
-/// the branch afterwards, so a switch during the refresh could otherwise
-/// attach another branch's verdict to the displayed tip; where the
-/// checkout no longer matches, the context says unknown (the same
-/// "refresh again" vocabulary brief.rs uses for this race).
-fn read(path: &Path, expected_branch: Option<&str>) -> Option<PrContext> {
+fn read(path: &Path, displayed: Displayed<'_>) -> Option<PrContext> {
     read_with(
         path,
         &mut local("gh", path),
         &mut local("sykli", path),
-        expected_branch,
+        displayed,
     )
 }
 
@@ -175,8 +181,8 @@ fn read(path: &Path, expected_branch: Option<&str>) -> Option<PrContext> {
 /// an observed detached HEAD, or no open PR. Composed only by the desktop
 /// cockpit's Express refresh; the offline Linux reporter never calls this
 /// and makes no network read.
-pub fn lines(path: &Path, expected_branch: Option<&str>) -> Vec<String> {
-    compose(read(path, expected_branch))
+pub fn lines(path: &Path, displayed: Displayed<'_>) -> Vec<String> {
+    compose(read(path, displayed))
 }
 
 /// The display lines of one composed context (pure, pinned by tests).
@@ -196,7 +202,7 @@ fn read_with(
     path: &Path,
     gh: &mut Command,
     sykli: &mut Command,
-    expected_branch: Option<&str>,
+    displayed: Displayed<'_>,
 ) -> Option<PrContext> {
     let branch = match current_branch(path) {
         Ok(Some(branch)) => branch,
@@ -206,16 +212,29 @@ fn read_with(
         // unknown, never assumed absent.
         Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
     };
-    // The row displays the branch Brief::read captured; where the
-    // checkout moved during the refresh, these lines would answer for
-    // another branch than the one displayed — say unknown, never guess.
-    if let Some(expected) = expected_branch
+    // The row displays what Brief::read captured; where the checkout
+    // moved during the refresh, these lines would answer for another
+    // branch or tip than the one displayed — say unknown, never guess.
+    if let Some(expected) = displayed.branch
         && !expected.is_empty()
         && expected != branch
     {
         return Some(PrContext::Unknown(one_line(&format!(
             "the checkout moved from {expected} to {branch} during the read; refresh again"
         ))));
+    }
+    if let Some(expected) = displayed.head {
+        match current_head(path) {
+            Ok(head) if head == expected => {}
+            Ok(head) => {
+                return Some(PrContext::Unknown(one_line(&format!(
+                    "the checkout moved from {} to {} during the read; refresh again",
+                    &expected[..expected.len().min(8)],
+                    &head[..head.len().min(8)]
+                ))));
+            }
+            Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
+        }
     }
     let (git_dir, common_dir) = match git_dirs(path) {
         Ok(dirs) => dirs,
@@ -274,6 +293,25 @@ fn current_branch(path: &Path) -> Result<Option<String>, String> {
         Some(1) => Ok(None),
         _ => Err(format!("git symbolic-ref failed (exit {})", out.status)),
     }
+}
+
+/// The OID of the commit HEAD points at, for the displayed-tip check.
+/// `Err` where the read failed or answered unreadably — said as unknown.
+fn current_head(path: &Path) -> Result<String, String> {
+    let out = local("git", path)
+        .args(["rev-parse", "HEAD"])
+        .output_bounded()
+        .map_err(|err| format!("cannot read the checked-out revision: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git rev-parse HEAD failed (exit {})", out.status));
+    }
+    let head = std::str::from_utf8(&out.stdout)
+        .map_err(|_| "git rev-parse HEAD answered in unreadable text".to_string())?
+        .trim_end_matches(['\r', '\n']);
+    if head.len() != 40 || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("git rev-parse HEAD named no commit OID".to_string());
+    }
+    Ok(head.to_string())
 }
 
 /// The worktree's own git dir and the clone's common dir, both absolute.
@@ -1253,6 +1291,36 @@ mod tests {
         root.canonicalize().unwrap()
     }
 
+    /// As [`git_repo`], plus one commit on the branch, returning the repo
+    /// and its HEAD OID — for the displayed-tip check, which needs a HEAD.
+    fn git_repo_committed(dir: &Path, config: &str) -> (PathBuf, String) {
+        let root = git_repo(dir, config, false);
+        let git = |args: &[&str]| {
+            let out = fixture_git(&root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}: {:?}", args, out.stderr);
+            out
+        };
+        fs::write(root.join("file.txt"), "content\n").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "tip"]);
+        let out = git(&["rev-parse", "HEAD"]);
+        let head = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        (root, head)
+    }
+
     /// The gh answer for one open PR of this clone, number `number`.
     fn gh_answer(number: u64, owner: &str, repo: &str) -> String {
         json!([{
@@ -2068,11 +2136,11 @@ mod tests {
         root: &Path,
         gh: Option<PathBuf>,
         sykli: Option<PathBuf>,
-        expected: Option<&str>,
+        displayed: Displayed<'_>,
     ) -> Option<PrContext> {
         let mut gh_cmd = Command::new(gh.unwrap_or_else(|| dir.join("gh-missing")));
         let mut sykli_cmd = Command::new(sykli.unwrap_or_else(|| dir.join("sykli-missing")));
-        read_with(root, &mut gh_cmd, &mut sykli_cmd, expected)
+        read_with(root, &mut gh_cmd, &mut sykli_cmd, displayed)
     }
 
     #[test]
@@ -2087,7 +2155,7 @@ mod tests {
             include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
             "",
         );
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), None);
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), Displayed::default());
         let status = match found {
             Some(PrContext::Open(status)) => status,
             other => panic!("expected an open PR, got {other:?}"),
@@ -2119,7 +2187,10 @@ mod tests {
         let dir = temp_dir("absent");
         // No GitHub remote in the config.
         let root = git_repo(&dir, "[core]\n\tbare = false\n", false);
-        assert_eq!(read_e2e(&dir, &root, None, None, None), None);
+        assert_eq!(
+            read_e2e(&dir, &root, None, None, Displayed::default()),
+            None
+        );
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
         // A scope remote observed not to be GitHub.
         let root = git_repo(
@@ -2127,11 +2198,17 @@ mod tests {
             "[remote \"origin\"]\n\turl = /local/path.git\n",
             false,
         );
-        assert_eq!(read_e2e(&dir, &root, None, None, None), None);
+        assert_eq!(
+            read_e2e(&dir, &root, None, None, Displayed::default()),
+            None
+        );
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
         // A detached HEAD names no branch — an OBSERVED absence.
         let root = git_repo(&dir, REMOTE_CONFIG, true);
-        assert_eq!(read_e2e(&dir, &root, None, None, None), None);
+        assert_eq!(
+            read_e2e(&dir, &root, None, None, Displayed::default()),
+            None
+        );
         assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
         // The helper distinguishes the observed detach from a failed read.
         assert_eq!(current_branch(&root).unwrap(), None);
@@ -2145,7 +2222,7 @@ mod tests {
         // the way an observed detached HEAD is.
         let root = dir.join("plain");
         fs::create_dir_all(&root).unwrap();
-        let found = read_e2e(&dir, &root, None, None, None);
+        let found = read_e2e(&dir, &root, None, None, Displayed::default());
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected unknown, got {other:?}"),
@@ -2168,7 +2245,16 @@ mod tests {
         // the lines must not answer for another branch than the one
         // displayed — said unknown, and gh is never asked.
         let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
-        let found = read_e2e(&dir, &root, Some(gh), None, Some("main"));
+        let found = read_e2e(
+            &dir,
+            &root,
+            Some(gh),
+            None,
+            Displayed {
+                branch: Some("main"),
+                head: None,
+            },
+        );
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected unknown, got {other:?}"),
@@ -2186,12 +2272,58 @@ mod tests {
             include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
             "",
         );
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), Some("work"));
+        let found = read_e2e(
+            &dir,
+            &root,
+            Some(gh),
+            Some(sykli),
+            Displayed {
+                branch: Some("work"),
+                head: None,
+            },
+        );
         assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
         // No expectation (the row could not confirm a branch): the read
         // proceeds on the branch it observes.
         let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
-        let found = read_e2e(&dir, &root, Some(gh), None, None);
+        let found = read_e2e(&dir, &root, Some(gh), None, Displayed::default());
+        assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
+    }
+
+    #[test]
+    fn a_tip_that_moved_during_the_read_says_unknown() {
+        let dir = temp_dir("tipmoved");
+        let (root, head) = git_repo_committed(&dir, REMOTE_CONFIG);
+        // No branch was confirmed (the case the branch guard cannot
+        // see): the row displays the tip OID Brief::read captured, and
+        // the checkout has moved on — said unknown, gh never asked.
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let displayed = Displayed {
+            branch: None,
+            head: Some("0123456789abcdef0123456789abcdef01234567"),
+        };
+        let found = read_e2e(&dir, &root, Some(gh), None, displayed);
+        let reason = match found {
+            Some(PrContext::Unknown(reason)) => reason,
+            other => panic!("expected unknown, got {other:?}"),
+        };
+        assert!(reason.contains("moved from 01234567"), "{reason}");
+        assert!(reason.contains("refresh again"), "{reason}");
+        assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
+        // …and where the displayed tip still matches, the read proceeds.
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let sykli = fake_program(
+            &dir,
+            "sykli",
+            0,
+            include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
+            "",
+        );
+        let displayed = Displayed {
+            branch: None,
+            head: Some(head.as_str()),
+        };
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), displayed);
         assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
     }
 
@@ -2229,11 +2361,17 @@ mod tests {
         let root = git_repo(&dir, REMOTE_CONFIG, false);
         // An empty answer.
         let gh = fake_program(&dir, "gh", 0, "[]", "");
-        assert_eq!(read_e2e(&dir, &root, Some(gh), None, None), None);
+        assert_eq!(
+            read_e2e(&dir, &root, Some(gh), None, Displayed::default()),
+            None
+        );
         assert!(argv_of(&dir, "sykli").is_none(), "sykli was asked");
         // A fork's PR with the same branch name.
         let gh = fake_program(&dir, "gh", 0, &gh_answer(11, "someone-else", "leon"), "");
-        assert_eq!(read_e2e(&dir, &root, Some(gh), None, None), None);
+        assert_eq!(
+            read_e2e(&dir, &root, Some(gh), None, Displayed::default()),
+            None
+        );
         assert!(argv_of(&dir, "sykli").is_none(), "sykli was asked");
     }
 
@@ -2242,7 +2380,7 @@ mod tests {
         let dir = temp_dir("ghfail");
         let root = git_repo(&dir, REMOTE_CONFIG, false);
         let gh = fake_program(&dir, "gh", 1, "", "auth required\n");
-        let found = read_e2e(&dir, &root, Some(gh), None, None);
+        let found = read_e2e(&dir, &root, Some(gh), None, Displayed::default());
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected the one unknown line, got {other:?}"),
@@ -2253,7 +2391,7 @@ mod tests {
         // An unverifiable scope says unknown WITHOUT asking gh.
         let dir = temp_dir("ghfailinclude");
         let root = git_repo(&dir, "[include]\n\tpath = /dev/null\n", false);
-        let found = read_e2e(&dir, &root, None, None, None);
+        let found = read_e2e(&dir, &root, None, None, Displayed::default());
         let reason = match found {
             Some(PrContext::Unknown(reason)) => reason,
             other => panic!("expected unknown, got {other:?}"),
@@ -2269,7 +2407,7 @@ mod tests {
         let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
         // sykli fails: the PR is still shown, every state unknown.
         let sykli = fake_program(&dir, "sykli", 2, "", "status: no document\n");
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), None);
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), Displayed::default());
         let status = match found {
             Some(PrContext::Open(status)) => status,
             other => panic!("expected an open PR, got {other:?}"),
@@ -2306,7 +2444,7 @@ mod tests {
             include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
             "",
         );
-        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), None);
+        let found = read_e2e(&dir, &root, Some(gh), Some(sykli), Displayed::default());
         assert!(matches!(found, Some(PrContext::Open(_))), "{found:?}");
         assert!(
             argv_of(&dir, "gh")

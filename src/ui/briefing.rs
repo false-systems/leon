@@ -226,17 +226,26 @@ impl Leon {
                                 .iter()
                                 .enumerate()
                                 .map(|(i, (_, path))| {
-                                    // The row displays the branch
-                                    // Brief::read captured; where the
-                                    // checkout moved during the refresh,
-                                    // the lines say unknown rather than
-                                    // answer for another branch.
-                                    let expected = data
-                                        .repos
-                                        .get(i)
-                                        .map(|r| r.branch.as_str())
-                                        .filter(|b| !b.is_empty());
-                                    crate::pr_status::lines(path, expected)
+                                    // The row displays what Brief::read
+                                    // captured: the confirmed branch, or
+                                    // — where the report could not confirm
+                                    // one — the displayed tip's OID. Where
+                                    // the checkout moved during the
+                                    // refresh, the lines say unknown
+                                    // rather than answer for another
+                                    // branch or tip.
+                                    let repo = data.repos.get(i);
+                                    let branch =
+                                        repo.map(|r| r.branch.as_str()).filter(|b| !b.is_empty());
+                                    let head = if branch.is_none() {
+                                        repo.and_then(|r| r.changes.first()).map(|c| c.id.as_str())
+                                    } else {
+                                        None
+                                    };
+                                    crate::pr_status::lines(
+                                        path,
+                                        crate::pr_status::Displayed { branch, head },
+                                    )
                                 })
                                 .collect();
                             debug_assert_eq!(pr_lines.len(), data.repos.len());
