@@ -1,0 +1,41 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "15b0274c0496c553e67b7f9efe23a86e5817cc48",
+  "head": "10b8f493bba70939f71ba62b9bba981d5b0f263a",
+  "base": "e553f0dc82b0d88f7d79b0fc03d45a7ab6992fb6",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/commit_status.rs:221 A v2 `unknown` verdict with no gaps produces no warning, so Express can show complete coverage and the Linux reporter can exit 0 despite unavailable proof."
+    },
+    {
+      "level": "blocking",
+      "text": "src/commit_status.rs:237 Non-current gaps bypass the three-line cap entirely, allowing historical gaps to flood the display and potentially exceed the Linux report size limit."
+    },
+    {
+      "level": "look",
+      "text": "src/commit_status.rs:130 Absolute paths enclosed in quotes or prefixed by `path=` survive sanitization and can appear in exported warnings."
+    },
+    {
+      "level": "look",
+      "text": "docs/contracts.md:131 The claim that switching the commit-status default changes no document Leon reads contradicts the newly added direct read."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798504959,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  }
+}
