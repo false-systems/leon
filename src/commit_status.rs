@@ -101,17 +101,24 @@ fn scrub(text: &str) -> String {
 /// path separators and sentence punctuation are trimmed, mirroring the
 /// end-of-path character set in sykli's `sanitize` (`src/evaluate.rs`).
 fn basename_of(token: &str) -> Option<&str> {
-    let rest = token.trim_start_matches(['"', '\'', '`', '(', '[', '{']);
-    // A key=value prefix: strip only when the key contains no '/' (so a
-    // path segment that happens to contain '=' is not mangled). Split at
-    // the FIRST '=' (review look: rsplit_once left the key holding a
-    // path when the value itself contained '=', as in
-    // path=/Users/yair/private/file=1).
-    let rest = match rest.split_once('=') {
-        Some((key, value)) if !key.contains('/') && !value.is_empty() => value,
-        _ => rest,
-    };
-    let rest = rest.trim_start_matches(['"', '\'', '`']);
+    let mut rest = token.trim_start_matches(['"', '\'', '`', '(', '[', '{']);
+    // Strip key=value prefixes repeatedly (review look: a single split
+    // left nested assignments like option=path=/Users/yair/private/file
+    // intact). Split at the FIRST '=' and only when the key contains no
+    // '/' (so a path segment that happens to contain '=' is not mangled).
+    // Each iteration strictly shortens the string, so this terminates.
+    loop {
+        let trimmed = rest.trim_start_matches(['"', '\'', '`']);
+        match trimmed.split_once('=') {
+            Some((key, value)) if !key.contains('/') && !value.is_empty() => {
+                rest = value;
+            }
+            _ => {
+                rest = trimmed;
+                break;
+            }
+        }
+    }
     if !rest.starts_with('/') {
         return None;
     }
@@ -122,13 +129,15 @@ fn basename_of(token: &str) -> Option<&str> {
     Some(trimmed.rsplit('/').next().unwrap_or(trimmed))
 }
 
-/// A safe identifier from a producer string (L-5, X-6): scrub terminal
-/// controls, then reduce an absolute path to its basename — the same
-/// spelling the sykli v2 projector's `safe` closure uses (sykli
-/// `src/status.rs`, second adversarial review L1).
+/// A safe identifier from a producer string (L-5, X-6): terminal
+/// controls removed, all whitespace collapsed to single spaces (review
+/// look: preserved newlines in `code`/`scope`/`run`/`record` let one gap
+/// exceed the display cap), then an absolute path reduced to its
+/// basename — the same spelling the sykli v2 projector's `safe` closure
+/// uses (sykli `src/status.rs`, second adversarial review L1).
 fn safe_identifier(text: &str) -> String {
-    let scrubbed = scrub(text);
-    basename_of(&scrubbed).unwrap_or(&scrubbed).to_owned()
+    let collapsed = scrub(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    basename_of(&collapsed).unwrap_or(&collapsed).to_owned()
 }
 
 /// Scrub a producer message for display (L-5, D-16, X-6): terminal
@@ -607,6 +616,8 @@ mod tests {
             // Review look: a value containing '=' must not leave the
             // absolute path intact (rsplit_once made the key hold a path).
             ("path=/Users/yair/private/file=1", "file=1"),
+            // Review look: nested key= prefixes are stripped repeatedly.
+            ("option=path=/Users/yair/private/file", "file"),
             ("`/foo/bar`", "bar"),
             ("(/a/b/c)", "c"),
             // Non-path tokens pass through unchanged.
@@ -749,6 +760,9 @@ mod tests {
         assert_eq!(safe_identifier("/"), "?");
         assert_eq!(safe_identifier("relative/path"), "relative/path");
         assert_eq!(safe_identifier("/a/b/\u{1b}"), "b");
+        // Review look: embedded newlines collapse to single spaces.
+        assert_eq!(safe_identifier("line1\nline2"), "line1 line2");
+        assert_eq!(safe_identifier("a\tb"), "a b");
         assert_eq!(basename_of("not-a-path"), None);
         assert_eq!(basename_of("/a/b/c.txt"), Some("c.txt"));
         assert_eq!(basename_of("/a/b/"), Some("b"));
