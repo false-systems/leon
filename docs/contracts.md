@@ -46,6 +46,7 @@ would be a separate owner decision.
 | `sykli status --json` | `sykli-branch-status.v1` (E-02) | `src/brief.rs:106-112` | schema filter `src/brief.rs:199` |
 | `sykli status --commit HEAD --json` | `sykli-commit-status.v1` + shadow `sykli-commit-status.v2` (E-03/E-04, CL-02-L L-1) | `src/commit_status.rs` `read()`, wired into `Brief::read()` | per-document exact allowlist `src/commit_status.rs` `evaluate()`; unsupported schema → warning + proof unavailable (L-2) |
 | `sykli status --run ID --json` | `sykli-run-status.v1` (E-05) | `src/ui/live/checks.rs:56-66` | schema check `src/ui/live/checks.rs:10`; `.v2` refused (test `:375`) |
+| `gh pr list` (one bounded read) + `sykli status --pr N --json --remote NAME` | `sykli-status-pr.v1` (WP-13, leon#11) | `src/pr_status.rs` `lines()`, composed at the Express refresh (`src/ui/briefing.rs`) | schema + per-part token validation in `record_from()`; a failed or unvalidating read says unknown on the repo's PR line, never a verdict; no open PR / observed detached HEAD / no GitHub remote → silent absence |
 | `ohjaa review --list --json` | `ohjaa-pending.v1` (E-13) | `src/brief.rs:155-161` | schema filter `src/brief.rs:199` |
 | `toimija sessions --json` | unversioned → `toimija-sessions.v1` (E-11) | `src/ui/live.rs:360-376` | dual-read gate `src/ui/live.rs:315-328` (§4) |
 | occurrence files `false/occurrences/*.json` | `sdlc.*` envelope (E-07) | `src/raw.rs:227+` | envelope checks `src/raw.rs:54-70`; dictionary conformance §1 |
@@ -53,6 +54,29 @@ would be a separate owner decision.
 
 Unsupported versions are a said gap at the consumer, never a silent
 misread: a schema-mismatched document is refused whole with a warning.
+
+**WP-13 (leon#11) read scope.** The PR-status slice adds two reads,
+registered here per the D-10 rule: one bounded `gh pr list` (a public
+GitHub read of the scope remote's open PRs for the checked-out branch,
+pinned with `--repo github.com/<owner>/<repo>` parsed from the clone's own
+config files — raw urls and configured remote values are never echoed into
+diagnostics, they can carry embedded credentials) and one bounded
+`sykli status --pr N --json --remote NAME` (pinned to the same remote by
+name, so sykli cannot resolve the number in a different default
+repository). The remote scope is resolved from the clone's config files in
+git's own order (common config, the worktree's own config, then
+`config.worktree` where `extensions.worktreeConfig` is set); leon's parser
+is a deliberate strict subset of git's config syntax — any form it does
+not understand inside a scope-deciding section says unknown WITHOUT asking
+`gh` (see `fixtures/sykli-status-pr.v1.fixture.PROVENANCE.md`). Both reads
+ride the LEON-PROC bounded runner (10 s / 1 MiB per stream); the slice is
+projection-only — it writes nothing, fetches nothing, posts nothing — and
+never touches the branch-status proof, which stays the proof source. The
+read runs only in the desktop cockpit, composed at the Express refresh:
+`Brief::read` is shared with the offline Linux reporter, which composes no
+PR context and makes no network read (the report format carries none). The
+producer's golden fixture is copied byte-identical to `fixtures/` with a
+provenance note, and `src/pr_status.rs`'s contract test validates it.
 
 ## 3. Read scope — private-adjacent reads (owner answer OQ-7: registered)
 
@@ -167,6 +191,15 @@ coordinated consumer change (register E-05).
 - Runtime enforcement of the vendored `sdlc.v1` dictionary on Leon's read
   path (today: conformance tests only, §1) — a behavior change needing its
   own decision.
+- Leon's PR-status config parser (`src/pr_status.rs`) is a strict subset of
+  git's config syntax: repos using includes, line continuations or exotic
+  config forms read `PR state: unknown` rather than a block (fail-closed,
+  flagged in `fixtures/sykli-status-pr.v1.fixture.PROVENANCE.md`).
+  Widening it toward git's full syntax is an owner decision.
+- The field guide's "No network" claim was amended for the cockpit's one
+  bounded `gh` read (leon#11 mandates the read; the guide now documents it
+  precisely, and the Linux reporter makes none). The guarantee change needs
+  the owner's word.
 - The false-brain-side spec + golden fixture for `leon-linux.v1` (register
   §8 gap 1) and the report transport registration (E-25 known gap).
 - The read-scope register entry in false-brain naming E-18/E-12 as

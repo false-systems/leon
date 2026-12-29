@@ -801,6 +801,25 @@ pub(super) fn page(
         &view.data.events
     };
     let mut tasks = by_work(data, events, history);
+    // WP-13 (leon#11): the open-PR status of each checked-out branch rides
+    // its tip leg's detail — composed at the Express refresh
+    // (src/ui/briefing.rs), not in shared code, so the offline Linux
+    // reporter makes no network read. Local lines never render against a
+    // saved report. A verdict appears only from a record that parsed and
+    // validated; a failed read says unknown.
+    if !linux {
+        for task in &mut tasks {
+            for leg in &mut task.legs {
+                if let Some((i, 0)) = leg.checkout
+                    && let Some(lines) = state.pr_lines.get(i)
+                {
+                    for line in lines {
+                        leg.detail.push_str(&format!("\n{line}"));
+                    }
+                }
+            }
+        }
+    }
     if let Some(laptop) = &state.laptop {
         let other = if linux {
             &view.data.events
