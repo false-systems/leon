@@ -122,13 +122,19 @@ historical `sdlc.*` v1 contract is unchanged (L-7). The read rides the
 on-demand Express refresh inside `Brief::read()` (L-10) through the same
 bounded child runner (10 s / 1 MiB, LEON-PROC).
 
-The one coupling to a commit-status default switch is indirect:
-`sykli-branch-status.v1`'s per-branch `proof` is the verdict `status
---commit` gives (sykli `src/status.rs:925-928`), but the branch surface
-never takes the v2 projector — sykli `src/status.rs:32-34` ("the branch
-surface never takes it (it stays v1)") and the `status_of(..., v2: false,
-..)` call at `src/status.rs:1172-1179`. So a v2 default switch for
-`--commit` alone changes no document Leon reads.
+The one coupling to a commit-status default switch was indirect at the
+time of the original verification: `sykli-branch-status.v1`'s per-branch
+`proof` is the verdict `status --commit` gives (sykli
+`src/status.rs:925-928`), but the branch surface never takes the v2
+projector — sykli `src/status.rs:32-34` ("the branch surface never takes
+it (it stays v1)") and the `status_of(..., v2: false, ..)` call at
+`src/status.rs:1172-1179`. **Since CL-02-L (2026-12-29), Leon also reads
+`status --commit` directly** (`src/commit_status.rs`, dual-reading v1 +
+shadow v2 per L-1/L-2), so a v2 default switch for `--commit` now changes
+a document Leon reads: the dual-read allowlist already accepts both
+`sykli-commit-status.v1` and `sykli-commit-status.v2`, and a producer
+default switch needs no Leon-side change — but the shadow-window
+dual-read must stay until every consumer has migrated (D-10).
 
 The v2 entry shape (sykli `src/status.rs:755-769`) keeps `judgement` and
 carries only a repo-relative-or-null `path` (no absolute receipt paths; the

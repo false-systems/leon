@@ -53,10 +53,11 @@ pub(crate) fn proof_reason(proof: &str) -> Option<Option<&'static str>> {
 ///   or any `affects_current: true` gap) forces `repo.proof = "unknown"` —
 ///   not a recognized `proof_reason` token, so the checks station renders
 ///   Unknown, never green — and `status_known = false`, despite a readable
-///   branch verdict. Gap lines surface as warnings (L-5).
-/// - Warnings without `proof_unavailable` (non-current gaps, read issues)
-///   still mark `status_known = false`: missing coverage is said, never
-///   rendered as a clean result.
+///   branch verdict.
+/// - Gap lines (L-5, capped at the commit-status boundary) are ALWAYS
+///   surfaced as warnings — current-affecting and non-current alike.
+/// - Any warning or gap line marks `status_known = false`: missing
+///   coverage is said, never rendered as a clean result.
 /// - A clean result (recognized verdict, no gaps, no warnings) changes
 ///   nothing.
 ///
@@ -68,14 +69,25 @@ fn apply_commit_status(
     cs: crate::commit_status::CommitStatus,
 ) {
     let had_warnings = !cs.warnings.is_empty();
+    let had_gap_lines = !cs.gap_lines.is_empty();
     brief.warnings.extend(cs.warnings);
+    for line in &cs.gap_lines {
+        brief.warnings.push(format!("{name}: {line}"));
+    }
     if cs.proof_unavailable {
         repo.proof = "unknown".into();
         repo.status_known = false;
-        for line in &cs.gap_lines {
-            brief.warnings.push(format!("{name}: {line}"));
+        // L-3 / review blocking: proof unavailable must always be visible.
+        // Defense in depth — every current producer path already attaches
+        // a warning or gap line, but a future path must not silently
+        // render unavailable proof as complete coverage.
+        if !had_warnings && !had_gap_lines {
+            brief
+                .warnings
+                .push(format!("{name}: commit proof unavailable"));
         }
-    } else if had_warnings {
+    }
+    if had_warnings || had_gap_lines {
         repo.status_known = false;
     }
 }
@@ -745,10 +757,11 @@ mod tests {
         assert_eq!(proof_reason(&repo.proof), None);
     }
 
-    // CL-02-L L-3: non-current gaps stay warnings and mark the status not
-    // fully known, but do NOT override a readable branch proof.
+    // CL-02-L L-3: non-current gaps stay visible (as gap lines, always
+    // surfaced as warnings) and mark the status not fully known, but do
+    // NOT override a readable branch proof.
     #[test]
-    fn commit_status_non_current_warnings_do_not_override_branch_proof() {
+    fn commit_status_non_current_gaps_do_not_override_branch_proof() {
         let mut b = Brief::default();
         let mut repo = Repo {
             name: "demo".into(),
@@ -758,8 +771,8 @@ mod tests {
         };
         let cs = crate::commit_status::CommitStatus {
             proof_unavailable: false,
-            gap_lines: vec![],
-            warnings: vec!["demo: unreadable_receipt (tree) · record r.json".into()],
+            gap_lines: vec!["unreadable_receipt (tree) · record r.json".into()],
+            warnings: vec![],
         };
         apply_commit_status(&mut b, &mut repo, "demo", cs);
         assert_eq!(repo.proof, "proven");
@@ -768,6 +781,29 @@ mod tests {
             b.warnings,
             ["demo: unreadable_receipt (tree) · record r.json"]
         );
+    }
+
+    // CL-02-L L-3 / review blocking: proof unavailable must always be
+    // visible — even if a future producer path sets the flag without
+    // attaching a warning or gap line, the display says so explicitly.
+    #[test]
+    fn commit_status_unavailable_without_explanation_still_warns() {
+        let mut b = Brief::default();
+        let mut repo = Repo {
+            name: "demo".into(),
+            proof: "proven".into(),
+            status_known: true,
+            ..checkout("aaa")
+        };
+        let cs = crate::commit_status::CommitStatus {
+            proof_unavailable: true,
+            gap_lines: vec![],
+            warnings: vec![],
+        };
+        apply_commit_status(&mut b, &mut repo, "demo", cs);
+        assert_eq!(repo.proof, "unknown");
+        assert!(!repo.status_known);
+        assert_eq!(b.warnings, ["demo: commit proof unavailable"]);
     }
 
     // CL-02-L L-1: a clean commit-status cross-check changes nothing —

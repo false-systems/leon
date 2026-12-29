@@ -75,10 +75,12 @@ pub struct CommitStatus {
     /// an unsupported schema, an unrecognized verdict token, a v2 `unknown`
     /// verdict, or any `evidence_gaps[]` entry with `affects_current: true`.
     pub proof_unavailable: bool,
-    /// L-5: display lines for current-affecting gaps, capped at
-    /// [`MAX_GAP_LINES`] plus a "+N more" line. Safe identifiers only.
+    /// L-5: display lines for ALL gaps (current-affecting and non-current),
+    /// capped at [`MAX_GAP_LINES`] total plus a "+N more" line — current-
+    /// affecting lines first. Safe identifiers only. Always surfaced as
+    /// warnings by `apply_commit_status`.
     pub gap_lines: Vec<String>,
-    /// Visible warnings: non-current gaps, read failures, version
+    /// Visible warnings: bare `unknown` verdict, read failures, version
     /// negotiation, non-zero exit, producer stderr.
     pub warnings: Vec<String>,
 }
@@ -92,16 +94,25 @@ fn scrub(text: &str) -> String {
 }
 
 /// Reduce one token that reads as an absolute path to its basename, or
-/// return `None` when the token is not an absolute path. Trailing path
-/// separators and sentence punctuation are trimmed first, mirroring the
+/// return `None` when the token is not an absolute path. Leading wrappers
+/// — quotes, backticks, opening brackets, `key=` prefixes — are stripped
+/// first so a path cannot hide behind them (review look: quoted or
+/// `path=`-prefixed absolute paths survived the first spelling). Trailing
+/// path separators and sentence punctuation are trimmed, mirroring the
 /// end-of-path character set in sykli's `sanitize` (`src/evaluate.rs`).
 fn basename_of(token: &str) -> Option<&str> {
-    if !token.starts_with('/') {
+    let rest = token.trim_start_matches(['"', '\'', '`', '(', '[', '{']);
+    // A key=value prefix: strip only when the key contains no '/' (so a
+    // path segment that happens to contain '=' is not mangled).
+    let rest = match rest.rsplit_once('=') {
+        Some((key, value)) if !key.contains('/') && !value.is_empty() => value,
+        _ => rest,
+    };
+    let rest = rest.trim_start_matches(['"', '\'', '`']);
+    if !rest.starts_with('/') {
         return None;
     }
-    let trimmed = token.trim_end_matches(|c: char| {
-        c == '/' || matches!(c, ':' | ',' | '"' | '\'' | ')' | ']' | '.')
-    });
+    let trimmed = rest.trim_end_matches(['/', '"', '\'', '`', ':', ',', ')', ']', '}', '.']);
     if trimmed.is_empty() {
         return Some("?");
     }
@@ -178,12 +189,6 @@ pub fn evaluate(doc: &Value, name: &str) -> CommitStatus {
             result.proof_unavailable = true;
         }
     }
-    // L-5: at most MAX_GAP_LINES gap lines per repo, then "+N more".
-    if result.gap_lines.len() > MAX_GAP_LINES {
-        let extra = result.gap_lines.len() - MAX_GAP_LINES;
-        result.gap_lines.truncate(MAX_GAP_LINES);
-        result.gap_lines.push(format!("+{extra} more"));
-    }
     result
 }
 
@@ -214,11 +219,20 @@ fn evaluate_v1(doc: &Value, name: &str, result: &mut CommitStatus) {
 /// A v2 shadow document: the native `unknown` verdict and structured
 /// `evidence_gaps` (L-3). A verdict `unknown`, or any gap with
 /// `affects_current: true`, forces `proof_unavailable` despite a readable
-/// verdict; `affects_current: false` gaps stay warnings.
+/// verdict; `affects_current: false` gaps stay visible but do not force
+/// unknown. All gap lines — current and non-current — share one L-5 cap
+/// of MAX_GAP_LINES per repo plus "+N more" (review blocking: non-current
+/// gaps previously bypassed the cap entirely and could flood the display).
 fn evaluate_v2(doc: &Value, name: &str, result: &mut CommitStatus) {
     let verdict = doc["verdict"].as_str().unwrap_or("");
     if verdict == "unknown" {
         result.proof_unavailable = true;
+        // L-3 / review blocking: a bare `unknown` verdict with no gaps
+        // must still produce a visible warning — never render as complete
+        // coverage with no said reason.
+        result
+            .warnings
+            .push(format!("{name}: commit proof is unknown"));
     } else if !V2_VERDICTS.contains(&verdict) {
         result.warnings.push(if verdict.is_empty() {
             format!("{name}: commit-status report has no verdict")
@@ -228,14 +242,34 @@ fn evaluate_v2(doc: &Value, name: &str, result: &mut CommitStatus) {
         result.proof_unavailable = true;
     }
     if let Some(gaps) = doc["evidence_gaps"].as_array() {
+        // Collect current-affecting and non-current gap lines separately;
+        // current-affecting lines are displayed first (they decide the
+        // verdict, non-current ones are context).
+        let mut current_lines = Vec::new();
+        let mut non_current_lines = Vec::new();
         for gap in gaps {
             let line = gap_line(gap);
             if gap["affects_current"].as_bool().unwrap_or(false) {
                 result.proof_unavailable = true;
-                result.gap_lines.push(line);
+                current_lines.push(line);
             } else {
-                result.warnings.push(format!("{name}: {line}"));
+                non_current_lines.push(line);
             }
+        }
+        // L-5: one combined cap — MAX_GAP_LINES gap lines per repo total,
+        // current-affecting first, then "+N more".
+        let total = current_lines.len() + non_current_lines.len();
+        let shown_current = current_lines.len().min(MAX_GAP_LINES);
+        let shown_non_current = (MAX_GAP_LINES - shown_current).min(non_current_lines.len());
+        let hidden = total - shown_current - shown_non_current;
+        result
+            .gap_lines
+            .extend(current_lines.into_iter().take(shown_current));
+        result
+            .gap_lines
+            .extend(non_current_lines.into_iter().take(shown_non_current));
+        if hidden > 0 {
+            result.gap_lines.push(format!("+{hidden} more"));
         }
     }
 }
@@ -266,7 +300,7 @@ pub fn read(path: &Path, name: &str, head: &str) -> CommitStatus {
         Ok(out) => out,
     };
     for line in String::from_utf8_lossy(&out.stderr).lines() {
-        let line = scrub(line);
+        let line = scrub_message(line);
         if !line.is_empty() {
             result.warnings.push(format!("{name}: {line}"));
         }
@@ -424,13 +458,15 @@ mod tests {
         }
     }
 
-    // L-3: a v2 `unknown` verdict forces proof unavailable by itself.
+    // L-3: a v2 `unknown` verdict forces proof unavailable by itself, and
+    // always produces a visible warning (review blocking: a bare unknown
+    // must never render as complete coverage with no said reason).
     #[test]
     fn v2_unknown_verdict_forces_proof_unavailable() {
         let result = evaluate(&v2("unknown", json!([])), "demo");
         assert!(result.proof_unavailable);
         assert!(result.gap_lines.is_empty());
-        assert!(result.warnings.is_empty());
+        assert_eq!(result.warnings, ["demo: commit proof is unknown"]);
     }
 
     // L-3: every other recognized v2 verdict is readable on its own.
@@ -467,9 +503,11 @@ mod tests {
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     }
 
-    // L-3: affects_current:false gaps stay warnings, never force unknown.
+    // L-3: affects_current:false gaps do NOT force unknown — they stay
+    // visible as gap lines (always surfaced as warnings by
+    // apply_commit_status) but leave proof_unavailable false.
     #[test]
-    fn non_current_gaps_stay_warnings() {
+    fn non_current_gaps_stay_visible_without_forcing_unknown() {
         let doc = v2(
             "proven",
             json!([
@@ -479,9 +517,10 @@ mod tests {
         );
         let result = evaluate(&doc, "demo");
         assert!(!result.proof_unavailable);
-        assert!(result.gap_lines.is_empty());
-        assert_eq!(result.warnings.len(), 2);
-        assert!(result.warnings.iter().all(|w| w.starts_with("demo: ")));
+        assert_eq!(result.gap_lines.len(), 2);
+        assert!(result.gap_lines[0].contains("unreadable_receipt"));
+        assert!(result.gap_lines[1].contains("evaluation_error"));
+        assert!(result.warnings.is_empty());
     }
 
     // L-3: a current-affecting gap dominates every readable verdict,
@@ -520,6 +559,74 @@ mod tests {
         assert_eq!(result.gap_lines.len(), 3);
     }
 
+    // L-5 / review blocking: current and non-current gaps share ONE
+    // combined cap — non-current gaps can no longer bypass it and flood
+    // the display. Current-affecting lines are shown first.
+    #[test]
+    fn current_and_non_current_gaps_share_one_combined_cap() {
+        // 2 current + 3 non-current = 5 total → 3 shown + "+2 more".
+        let mut gaps = vec![gap("unreadable_journal", true), gap("unreadable_run", true)];
+        for i in 0..3 {
+            let mut g = gap("unreadable_receipt", false);
+            g["record"] = json!(format!("non-current-{i}.json"));
+            gaps.push(g);
+        }
+        let result = evaluate(&v2("proven", json!(gaps)), "demo");
+        assert!(result.proof_unavailable); // current-affecting gaps present
+        assert_eq!(result.gap_lines.len(), 4); // 3 + "+2 more"
+        assert_eq!(result.gap_lines[3], "+2 more");
+        // Current-affecting lines come first.
+        assert!(result.gap_lines[0].contains("unreadable_journal"));
+        assert!(result.gap_lines[1].contains("unreadable_run"));
+        // The third slot goes to a non-current gap.
+        assert!(result.gap_lines[2].contains("unreadable_receipt"));
+
+        // Only non-current gaps: still capped at 3 + "+N more".
+        let gaps: Vec<Value> = (0..5)
+            .map(|i| {
+                let mut g = gap("evaluation_error", false);
+                g["record"] = json!(format!("nc-{i}.json"));
+                g
+            })
+            .collect();
+        let result = evaluate(&v2("proven", json!(gaps)), "demo");
+        assert!(!result.proof_unavailable);
+        assert_eq!(result.gap_lines.len(), 4);
+        assert_eq!(result.gap_lines[3], "+2 more");
+    }
+
+    // L-5/X-6 / review look: absolute paths hidden behind quotes or
+    // key=value prefixes are still reduced to their basename.
+    #[test]
+    fn quoted_and_key_value_prefixed_paths_are_reduced_to_basename() {
+        for (token, expected) in [
+            ("\"/Users/yair/secret/path\"", "path"),
+            ("'/etc/passwd'", "passwd"),
+            ("path=/Users/yair/secret", "secret"),
+            ("`/foo/bar`", "bar"),
+            ("(/a/b/c)", "c"),
+            // Non-path tokens pass through unchanged.
+            ("plain", "plain"),
+            ("key=value", "key=value"),
+            ("relative/path", "relative/path"),
+        ] {
+            assert_eq!(
+                basename_of(token).unwrap_or(token),
+                expected,
+                "token: {token:?}"
+            );
+        }
+        // A path segment containing '=' is not mangled by the key=value
+        // stripping.
+        assert_eq!(basename_of("/foo/bar=baz"), Some("bar=baz"));
+        // scrub_message applies the same reduction inside sentences;
+        // wrappers (quotes, key= prefixes) are stripped with the path.
+        assert_eq!(
+            scrub_message("read \"/Users/yair/secret\" and path=/etc/passwd now"),
+            "read secret and passwd now"
+        );
+    }
+
     // L-5/X-6: gap text never carries an absolute path or a terminal
     // control, even from a forged producer document (defense in depth).
     #[test]
@@ -546,15 +653,15 @@ mod tests {
     // never a panic or a silently dropped gap.
     #[test]
     fn sparse_gap_entries_still_say_something() {
-        // An empty gap entry still produces a said line — in warnings,
-        // since affects_current defaults to false — never a silent drop.
+        // An empty gap entry still produces a said line — in gap_lines,
+        // since all gaps share the one capped list — never a silent drop.
         let result = evaluate(&v2("proven", json!([json!({})])), "demo");
         assert!(!result.proof_unavailable);
-        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(result.gap_lines.len(), 1);
         assert!(
-            result.warnings[0].contains("unknown"),
+            result.gap_lines[0].contains("unknown"),
             "{:?}",
-            result.warnings
+            result.gap_lines
         );
         // A gap with affects_current:true but no other fields still
         // produces a gap line with the default identifiers.
