@@ -1,0 +1,34 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "6e43dcb28c58c2fd8aefb2afcd5434d2a7e82955",
+  "head": "fc0ccb99e850c9bfeeafce4e55ecb9484d97fad6",
+  "base": "e553f0dc82b0d88f7d79b0fc03d45a7ab6992fb6",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/commit_status.rs:109 Splitting at the first `=` now leaves nested assignments such as `option=path=/Users/yair/private/file` intact, exposing an absolute path that the previous implementation removed."
+    },
+    {
+      "level": "look",
+      "text": "src/commit_status.rs:130 `safe_identifier` still preserves embedded newlines in `code`, `scope`, `run`, and `record`, allowing a single gap to exceed the three-line display cap despite the message fix."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798505170,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "f2a728e07fcb7f67147dcaec33136aaceb012dad"
+}
