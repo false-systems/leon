@@ -1,0 +1,34 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "91ea47cb4ec23dc71d04b320881c56378d3a360e",
+  "head": "3c05a822a2b45599016b0968c6ec92f8287585f0",
+  "base": "64a9a2350422613f7d4d346fcb17ec32771152cc",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/ui/briefing.rs:240 — When the branch is confirmed, the tip check is skipped, so a commit or reset on that same branch during refresh can still attach a newer PR verdict to the old displayed tip."
+    },
+    {
+      "level": "look",
+      "text": "docs/contracts.md:199 — The cockpit sends repository and branch information to GitHub on refresh, and the change to the former no-network guarantee still awaits the owner’s decision."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [],
+  "independent": "unknown",
+  "at": 1798587313,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v3",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0,
+  "reviewer_program": {
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    }
+  },
+  "follows": "d59c3ea18a318d0199d46e1867efd44c4a8b2e27"
+}
