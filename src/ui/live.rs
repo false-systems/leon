@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Board {
     extra: Snapshot,
     pub(super) combined: std::cell::OnceCell<Snapshot>,
@@ -69,12 +69,108 @@ impl Tools {
     }
 }
 
+fn process_table(processes: &str) -> BTreeMap<u32, (u32, String)> {
+    let mut table = BTreeMap::new();
+    for line in processes.lines() {
+        let Some((pid, tail)) = line.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((parent, executable)) = tail.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
+            continue;
+        };
+        let Some(name) = executable.trim().rsplit('/').next() else {
+            continue;
+        };
+        table.insert(pid, (parent, name.to_owned()));
+    }
+    table
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ProcessSample {
+    sessions: Vec<(u32, u32, String)>,
+    activity: BTreeMap<u32, Tools>,
+}
+
+impl ProcessSample {
+    fn parse(processes: &str) -> Self {
+        let processes = process_table(processes);
+        let mut relevant = BTreeSet::new();
+        for (pid, (_, name)) in &processes {
+            if name == "toimija" {
+                relevant.insert(*pid);
+                for (child, (parent, _)) in &processes {
+                    if parent == pid {
+                        relevant.insert(*child);
+                    }
+                }
+            }
+        }
+        let sessions = relevant
+            .into_iter()
+            .filter_map(|pid| {
+                let (parent, name) = processes.get(&pid)?;
+                Some((pid, *parent, name.clone()))
+            })
+            .collect();
+        let activity = tool_activity(&processes);
+        Self { sessions, activity }
+    }
+
+    pub(super) fn sessions_match(&self, other: &Self) -> bool {
+        self.sessions == other.sessions
+    }
+
+    pub(super) fn activity_match(&self, other: &Self) -> bool {
+        self.activity == other.activity
+    }
+
+    pub(super) fn apply_to(&self, board: &mut Board) {
+        board.apply_activity(&self.activity);
+    }
+}
+
+fn tool_activity(processes: &BTreeMap<u32, (u32, String)>) -> BTreeMap<u32, Tools> {
+    let mut activity = BTreeMap::new();
+    for (pid, (_, name)) in processes {
+        let Some(step) = TOOLS.iter().position(|tool| tool.0 == name.as_str()) else {
+            continue;
+        };
+        let mut current = *pid;
+        for _ in 0..32 {
+            let Some((parent, process_name)) = processes.get(&current) else {
+                break;
+            };
+            if process_name == "toimija" {
+                activity.entry(current).or_insert_with(Tools::default).0[step] = true;
+                break;
+            }
+            current = *parent;
+        }
+    }
+    activity
+}
+
+pub(super) fn process_sample() -> std::io::Result<ProcessSample> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!("ps exited {}", out.status)));
+    }
+    Ok(ProcessSample::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sample {
     first: i64,
     last: i64,
     tools: Tools,
 }
+#[derive(Clone)]
 struct Tip {
     at: i64,
     repo: String,
@@ -83,6 +179,7 @@ struct Tip {
     subject: String,
 }
 
+#[derive(Clone)]
 struct Worker {
     source: String,
     agent: String,
@@ -357,116 +454,103 @@ impl Board {
         }
     }
 
+    pub(super) fn extend_gaps(&mut self, gaps: impl IntoIterator<Item = String>) {
+        self.gaps.extend(gaps);
+    }
+
     pub(super) fn read(paths: &[(String, PathBuf)], workspace: Option<&Path>) -> Self {
         let mut board = Self::default();
         let outside = ("Workspace".to_owned(), PathBuf::from("/"));
-        for (repo, path) in std::iter::once(&outside).chain(paths) {
-            let mut cmd = crate::local::local("toimija", path);
-            cmd.args(["sessions", "--json"]);
-            if path == Path::new("/") {
-                cmd.arg("--outside-repos");
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (repo, path) in std::iter::once(&outside).chain(paths) {
+                let repo = repo.clone();
+                let path = path.clone();
+                handles.push((
+                    repo,
+                    scope.spawn(move || {
+                        let mut cmd = crate::local::local("toimija", &path);
+                        cmd.args(["sessions", "--json"]);
+                        if path == Path::new("/") {
+                            cmd.arg("--outside-repos");
+                        }
+                        cmd.output_bounded()
+                    }),
+                ));
             }
-            match cmd.output_bounded() {
-                Ok(out)
-                    if matches!(out.status.code(), Some(0 | 4))
-                        && let Ok(v) = serde_json::from_slice(&out.stdout) =>
-                {
-                    board.ingest(repo, &v, !out.status.success())
-                }
-                Err(error) => {
-                    board.partial_scans.insert(repo.into());
-                    board.gaps.insert(format!("{repo}: {error}"));
-                }
-                _ => {
-                    board.partial_scans.insert(repo.into());
-                    board.gaps.insert(format!("{repo}: sessions unavailable"));
-                }
-            }
-        }
-        if board
-            .rows
-            .values()
-            .any(|w| w.checkout.is_some() || !w.roots.is_empty())
-        {
-            for (repo, path) in paths {
-                if board.scoped_tips(repo, path, false).is_none() {
-                    // We cannot know which scoped paths a missing clone would
-                    // have matched. Don't summarize the others as a full set.
-                    for worker in board.rows.values_mut() {
-                        worker.git_partial = true;
+            // Join in declaration order: the first source still wins a duplicate
+            // session, even though the read-only commands run concurrently.
+            for (repo, handle) in handles {
+                match handle.join() {
+                    Ok(Ok(out))
+                        if matches!(out.status.code(), Some(0 | 4))
+                            && let Ok(v) = serde_json::from_slice(&out.stdout) =>
+                    {
+                        board.ingest(&repo, &v, !out.status.success());
                     }
-                    board
-                        .gaps
-                        .insert(format!("{repo}: checkout activity incomplete"));
+                    _ => {
+                        board.partial_scans.insert(repo.clone());
+                        board.gaps.insert(format!("{repo}: sessions unavailable"));
+                    }
                 }
             }
-        }
-        if let Some(root) = workspace {
-            board.follow(root, paths);
-        }
-        if !board.rows.is_empty() {
-            match std::process::Command::new("/bin/ps")
-                .args(["-axo", "pid=,ppid=,comm="])
-                .output_bounded()
+            let ps_handle = scope.spawn(|| {
+                std::process::Command::new("/bin/ps")
+                    .args(["-axo", "pid=,ppid=,comm="])
+                    .output_bounded()
+            });
+            if board
+                .rows
+                .values()
+                .any(|w| w.checkout.is_some() || !w.roots.is_empty())
             {
-                Ok(out) if out.status.success() => {
-                    board.running(&String::from_utf8_lossy(&out.stdout))
-                }
-                Err(error) => {
-                    board
-                        .gaps
-                        .insert(format!("Running tools unavailable: {error}"));
-                }
-                _ => {
-                    board.gaps.insert("Running tools unavailable".into());
+                for (repo, path) in paths {
+                    if board.scoped_tips(repo, path, false).is_none() {
+                        // We cannot know which scoped paths a missing clone would
+                        // have matched. Don't summarize the others as a full set.
+                        for worker in board.rows.values_mut() {
+                            worker.git_partial = true;
+                        }
+                        board
+                            .gaps
+                            .insert(format!("{repo}: checkout activity incomplete"));
+                    }
                 }
             }
-        }
+            if let Some(root) = workspace {
+                board.follow(root, paths);
+            }
+            let ps = ps_handle.join();
+            if !board.rows.is_empty() {
+                match ps {
+                    Ok(Ok(out)) if out.status.success() => {
+                        board.running(&String::from_utf8_lossy(&out.stdout));
+                    }
+                    _ => {
+                        board.gaps.insert("Running tools unavailable".into());
+                    }
+                }
+            }
+        });
         board
+    }
+
+    fn apply_activity(&mut self, activity: &BTreeMap<u32, Tools>) {
+        for worker in self.rows.values_mut() {
+            worker.running = if worker.state == "Open" {
+                worker.pid.and_then(|pid| activity.get(&pid)).copied()
+            } else {
+                None
+            };
+        }
     }
 
     // Sample executable names only. Walk back to the nearest launcher,
     // never credit a nested agent's tools to its parent.
     fn running(&mut self, processes: &str) {
-        let mut parents = BTreeMap::new();
-        let mut work = Vec::new();
-        for line in processes.lines() {
-            let Some((pid, tail)) = line.trim_start().split_once(char::is_whitespace) else {
-                continue;
-            };
-            let Some((parent, executable)) = tail.trim_start().split_once(char::is_whitespace)
-            else {
-                continue;
-            };
-            let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
-                continue;
-            };
-            let Some(name) = executable.trim().rsplit('/').next() else {
-                continue;
-            };
-            parents.insert(pid, (parent, name));
-            if let Some(tool) = TOOLS.iter().position(|t| t.0 == name) {
-                work.push((parent, tool));
-            }
-        }
-        for (mut parent, step) in work {
-            for _ in 0..32 {
-                let Some(&(next, name)) = parents.get(&parent) else {
-                    break;
-                };
-                if name == "toimija" {
-                    if let Some(w) = self
-                        .rows
-                        .values_mut()
-                        .find(|w| w.pid == Some(parent) && w.state == "Open")
-                    {
-                        w.running.get_or_insert_default().0[step] = true;
-                    }
-                    break;
-                }
-                parent = next;
-            }
-        }
+        let parents = process_table(processes);
+        let activity = tool_activity(&parents);
+        self.apply_activity(&activity);
     }
 
     // A folder declaration isn't authorship. Read only commits in the
@@ -926,5 +1010,32 @@ mod tests {
             );
             assert!(refused.partial_scans.contains("demo"), "{schema}");
         }
+    }
+
+    #[test]
+    fn process_sample_ignores_unrelated_changes_and_tracks_tool_ancestry() {
+        let baseline = "10 1 toimija\n11 10 codex\n12 11 zsh\n99 1 unrelated\n";
+        let sample = super::ProcessSample::parse(baseline);
+        let unrelated = super::ProcessSample::parse(&format!("{baseline}100 1 other\n"));
+        assert_eq!(sample, unrelated);
+
+        let busy = super::ProcessSample::parse(&format!("{baseline}13 12 cargo\n14 13 rustc\n"));
+        assert_ne!(sample, busy);
+        assert!(sample.sessions_match(&busy));
+        assert!(!sample.activity_match(&busy));
+        assert_eq!(busy.activity.len(), 1);
+        for program in ["cargo", "rustc"] {
+            let step = super::TOOLS
+                .iter()
+                .position(|tool| tool.0 == program)
+                .unwrap();
+            assert!(busy.activity[&10].0[step]);
+        }
+        assert!(!busy.sessions.iter().any(|(pid, _, _)| *pid == 12));
+        assert!(!busy.activity.contains_key(&99));
+
+        let exited = super::ProcessSample::parse("11 1 codex\n12 11 zsh\n99 1 unrelated\n");
+        assert!(!sample.sessions_match(&exited));
+        assert!(sample.activity_match(&exited));
     }
 }

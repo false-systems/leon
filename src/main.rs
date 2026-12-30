@@ -7,6 +7,7 @@ mod fonts;
 mod linux;
 mod local;
 mod raw;
+mod refresh;
 mod store;
 #[cfg(test)]
 mod tests;

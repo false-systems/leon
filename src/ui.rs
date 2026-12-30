@@ -5,6 +5,7 @@ mod live;
 mod reading;
 use crate::context::{Library, Report, Subjects};
 use crate::event::{Event, Link, link};
+use crate::refresh::{self, Debounce};
 use crate::store::{self, Snapshot, Sources};
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
@@ -48,6 +49,26 @@ fn label(text: impl Into<SharedString>, color: u32) -> Div {
         .text_size(px(11.))
         .text_color(rgb(color))
         .child(text.into())
+}
+fn icon_image() -> std::sync::Arc<RenderImage> {
+    static ICON: std::sync::LazyLock<std::sync::Arc<RenderImage>> =
+        std::sync::LazyLock::new(|| {
+            let mut pixels = image::load_from_memory_with_format(
+                include_bytes!("../packaging/icons/leon-64.png"),
+                image::ImageFormat::Png,
+            )
+            .expect("embedded Leon icon must be a valid PNG")
+            .into_rgba8();
+            // GPUI render images are BGRA, while the PNG decoder produces RGBA.
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+        });
+    ICON.clone()
+}
+fn app_icon(size: f32) -> Img {
+    img(icon_image()).size(px(size)).flex_none()
 }
 fn title(text: impl Into<SharedString>) -> Div {
     div()
@@ -964,7 +985,7 @@ fn window_bar(window: &Window) -> Div {
                 .flex_1()
                 .px_4()
                 .gap_2()
-                .child(div().size(px(9.)).rounded_full().bg(rgb(OXIDE)))
+                .child(app_icon(22.))
                 .child(label(APP_NAME, PAPER))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
                 .on_mouse_down(MouseButton::Right, |e, window, _| {
@@ -1199,79 +1220,166 @@ pub fn open(
                         scroll: ScrollHandle::new(),
                     };
                     let paths = sources.checkouts();
+                    let board_sources = sources.clone();
                     cx.spawn(async move |weak, cx| {
+                        let mut watch = refresh::Watch::new(refresh::board_targets(
+                            &board_sources,
+                            workspace.as_deref(),
+                        ));
+                        let mut debounce =
+                            Debounce::new(Duration::from_secs(5), Duration::from_millis(100));
+                        let mut last_process: Option<Result<live::ProcessSample, String>> = None;
+                        let mut last_process_at: Option<Instant> = None;
                         loop {
-                            let paths = paths.clone();
-                            let workspace = workspace.clone();
-                            let mut board = cx
-                                .background_executor()
-                                .spawn(
-                                    async move { live::Board::read(&paths, workspace.as_deref()) },
-                                )
-                                .await;
-                            if weak
-                                .update(cx, |v: &mut Leon, cx| {
-                                    board.observe(
-                                        v.board.as_ref(),
-                                        chrono::DateTime::<chrono::Utc>::from(
-                                            std::time::SystemTime::now(),
-                                        )
-                                        .timestamp(),
-                                    );
-                                    v.board = Some(board);
-                                    if v.tab == Tab::Live {
-                                        cx.notify();
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
+                            let now = Instant::now();
+                            if watch.take() {
+                                debounce.mark(now);
                             }
-                            Timer::after(Duration::from_secs(5)).await;
+                            if last_process_at.is_none_or(|at| {
+                                now.saturating_duration_since(at) >= Duration::from_millis(200)
+                            }) {
+                                let sampled = cx
+                                    .background_executor()
+                                    .spawn(async { live::process_sample() })
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                let mut session_changed = false;
+                                let mut activity_changed = false;
+                                match (last_process.as_ref(), &sampled) {
+                                    (Some(Ok(last)), Ok(current)) => {
+                                        session_changed = !last.sessions_match(current);
+                                        activity_changed = !last.activity_match(current);
+                                    }
+                                    (Some(last), current) if last != current => {
+                                        session_changed = true;
+                                    }
+                                    _ => {}
+                                }
+                                if session_changed {
+                                    debounce.mark(Instant::now());
+                                } else if activity_changed && let Ok(current) = &sampled {
+                                    let applied = current.clone();
+                                    if weak
+                                        .update(cx, move |v: &mut Leon, cx| {
+                                            let previous = v.board.clone();
+                                            if let Some(mut board) = v.board.take() {
+                                                applied.apply_to(&mut board);
+                                                board.observe(
+                                                    previous.as_ref(),
+                                                    chrono::DateTime::<chrono::Utc>::from(
+                                                        std::time::SystemTime::now(),
+                                                    )
+                                                    .timestamp(),
+                                                );
+                                                v.board = Some(board);
+                                                if v.tab == Tab::Live {
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                last_process = Some(sampled);
+                                last_process_at = Some(Instant::now());
+                            }
+                            if debounce.due(Instant::now()) {
+                                let read_paths = paths.clone();
+                                let read_workspace = workspace.clone();
+                                let mut board = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        live::Board::read(&read_paths, read_workspace.as_deref())
+                                    })
+                                    .await;
+                                watch.reconcile(refresh::board_targets(
+                                    &board_sources,
+                                    workspace.as_deref(),
+                                ));
+                                board.extend_gaps(watch.warnings().iter().cloned());
+                                if weak
+                                    .update(cx, |v: &mut Leon, cx| {
+                                        board.observe(
+                                            v.board.as_ref(),
+                                            chrono::DateTime::<chrono::Utc>::from(
+                                                std::time::SystemTime::now(),
+                                            )
+                                            .timestamp(),
+                                        );
+                                        v.board = Some(board);
+                                        if v.tab == Tab::Live {
+                                            cx.notify();
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                debounce.complete(Instant::now());
+                            }
+                            Timer::after(Duration::from_millis(25)).await;
                         }
                     })
                     .detach();
                     cx.spawn(async move |weak, cx| {
                         let mut sources = sources;
                         let mut previous: Option<(Snapshot, Instant)> = None;
+                        let mut watch = refresh::Watch::new(refresh::event_targets(&sources));
+                        let mut debounce =
+                            Debounce::new(Duration::from_secs(2), Duration::from_millis(50));
                         loop {
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    let mut fresh = sources.read();
-                                    if let Err(e) = store::sync(&mut db, &mut fresh) {
-                                        fresh.gaps.push(format!("Index unavailable: {e}"));
-                                    }
-                                    let (subjects, read_at) = match previous {
-                                        Some((last, at))
-                                            if last
-                                                .can_reuse_titles(&fresh.events, at.elapsed()) =>
-                                        {
-                                            (last.subjects, at)
-                                        }
-                                        _ => (
-                                            Subjects::read(&sources.checkouts(), &fresh.events),
-                                            Instant::now(),
-                                        ),
-                                    };
-                                    fresh.subjects = subjects;
-                                    (sources, db, fresh, read_at)
-                                })
-                                .await;
-                            (sources, db) = (result.0, result.1);
-                            if weak
-                                .update(cx, |v: &mut Leon, cx| {
-                                    if v.data != result.2 {
-                                        v.refresh(result.2.clone());
-                                        cx.notify();
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
+                            let now = Instant::now();
+                            if watch.take() {
+                                debounce.mark(now);
                             }
-                            previous = Some((result.2, result.3));
-                            Timer::after(Duration::from_secs(2)).await;
+                            if debounce.due(Instant::now()) {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let mut fresh = sources.read();
+                                        if let Err(e) = store::sync(&mut db, &mut fresh) {
+                                            fresh.gaps.push(format!("Index unavailable: {e}"));
+                                        }
+                                        let (subjects, read_at) = match previous {
+                                            Some((last, at))
+                                                if last.can_reuse_titles(
+                                                    &fresh.events,
+                                                    at.elapsed(),
+                                                ) =>
+                                            {
+                                                (last.subjects, at)
+                                            }
+                                            _ => (
+                                                Subjects::read(&sources.checkouts(), &fresh.events),
+                                                Instant::now(),
+                                            ),
+                                        };
+                                        fresh.subjects = subjects;
+                                        (sources, db, fresh, read_at)
+                                    })
+                                    .await;
+                                let (next_sources, next_db, mut fresh, read_at) = result;
+                                sources = next_sources;
+                                db = next_db;
+                                watch.reconcile(refresh::event_targets(&sources));
+                                fresh.gaps.extend(watch.warnings().iter().cloned());
+                                if weak
+                                    .update(cx, |v: &mut Leon, cx| {
+                                        if v.data != fresh {
+                                            v.refresh(fresh.clone());
+                                            cx.notify();
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                previous = Some((fresh, read_at));
+                                debounce.complete(Instant::now());
+                            }
+                            Timer::after(Duration::from_millis(25)).await;
                         }
                     })
                     .detach();
@@ -1470,5 +1578,19 @@ mod tests {
         v.show_gaps = true;
         v.refresh(v.data.clone());
         assert!(!v.show_gaps);
+    }
+
+    #[test]
+    fn titlebar_icon_is_decoded_before_rendering() {
+        let icon = super::icon_image();
+        let bytes = icon.as_bytes(0).expect("title-bar icon frame");
+        assert_eq!(bytes.len(), 64 * 64 * 4);
+        let pixels = bytes.as_chunks::<4>().0;
+        assert!(pixels.iter().any(|pixel| pixel[3] != 0));
+        assert!(
+            pixels
+                .iter()
+                .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+        );
     }
 }

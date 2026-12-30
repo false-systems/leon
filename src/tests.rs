@@ -615,3 +615,71 @@ fn envelope_reads_match_the_vendored_false_protocol_definition() {
     );
     assert!(time.contains("rfc3339"), "RFC 3339 validation");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_desktop_installer_preserves_the_matching_app_id_and_icons() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let desktop = fs::read_to_string(root.join("packaging/leon.desktop")).unwrap();
+    for line in [
+        "Type=Application",
+        "Exec=leon",
+        "TryExec=leon",
+        "Icon=leon",
+        "StartupWMClass=leon",
+    ] {
+        assert!(
+            desktop.lines().any(|candidate| candidate == line),
+            "missing desktop entry: {line}"
+        );
+    }
+    let ui = fs::read_to_string(root.join("src/ui.rs")).unwrap();
+    assert!(ui.contains("app_id: Some(\"leon\".into())"));
+    assert!(ui.contains("include_bytes!(\"../packaging/icons/leon-64.png\")"));
+    assert!(ui.contains(".child(app_icon(22.))"));
+
+    let prefix = std::env::temp_dir().join(format!(
+        "leon-desktop-test-{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    fs::create_dir(&prefix).unwrap();
+    let installed = std::process::Command::new("sh")
+        .arg(root.join("packaging/install-desktop.sh"))
+        .env("PREFIX", &prefix)
+        .env("HOME", &prefix)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&installed.stdout),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let expected = desktop.replacen(
+        "Icon=leon",
+        &format!(
+            "Icon={}/share/icons/hicolor/256x256/apps/leon.png",
+            prefix.display()
+        ),
+        1,
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("share/applications/leon.desktop")).unwrap(),
+        expected
+    );
+
+    for size in [16_u32, 32, 48, 64, 128, 256, 512] {
+        let source = fs::read(root.join(format!("packaging/icons/leon-{size}.png"))).unwrap();
+        assert!(source.len() > 24);
+        assert_eq!(&source[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&source[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(source[16..20].try_into().unwrap()), size);
+        assert_eq!(u32::from_be_bytes(source[20..24].try_into().unwrap()), size);
+        let installed =
+            fs::read(prefix.join(format!("share/icons/hicolor/{size}x{size}/apps/leon.png")))
+                .unwrap();
+        assert_eq!(installed, source);
+    }
+    fs::remove_dir_all(prefix).unwrap();
+}

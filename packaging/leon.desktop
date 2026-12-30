@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=trans LEON express
+Comment=Follow coding agents and their local evidence
+Exec=leon
+TryExec=leon
+Icon=leon
+Terminal=false
+Categories=Development;
+Keywords=coding;agent;evidence;
+StartupWMClass=leon

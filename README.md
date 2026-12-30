@@ -59,7 +59,8 @@ toimija run --intent "Trace how Leon draws a failed check" -- codex
 ```
 
 The intent labels the journey. Give Codex the task in its terminal.
-Leon checks for sessions about every five seconds. To watch more than
+Leon watches session and event files for changes and samples running tools
+every 200 ms, with fallback rescans for missed notifications. To watch more than
 one repo, pass their paths together: `cargo run --locked -- . ../my-app`.
 
 ### Linux setup
@@ -73,9 +74,31 @@ sudo apt install build-essential pkg-config libsqlite3-dev libssl-dev \
   libwayland-dev libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev libxrandr-dev libvulkan1
 ```
 
-For Mesa graphics, also install `mesa-vulkan-drivers`. From the Leon checkout,
-`cargo install --locked --path .` installs the native `leon` command.
-Use `leon --check .` for local event counts without a display.
+On Fedora, install the corresponding packages:
+
+```sh
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config sqlite-devel \
+  openssl-devel fontconfig-devel freetype-devel libxkbcommon-devel \
+  libxkbcommon-x11-devel wayland-devel libxcb-devel libX11-devel \
+  libXi-devel libXrandr-devel vulkan-loader mesa-vulkan-drivers
+```
+
+On Ubuntu, also install `mesa-vulkan-drivers` for Mesa graphics. From the Leon
+checkout, `cargo install --locked --path .` installs the native `leon` command.
+
+To add the application-menu entry and desktop/dock icon on Linux, run:
+
+```sh
+./packaging/install-desktop.sh
+```
+
+The installer uses no sudo and writes only Leon's desktop entry and hicolor
+icons under `~/.local/share` (or `$PREFIX/share` when `PREFIX` is set). Restart
+Leon afterwards so the desktop shell can associate its `leon` app ID with the
+new entry. The installed entry names the absolute PNG path so GNOME's native
+title bars, app grid and running-app switcher can resolve the same icon. Leon
+also draws the embedded PNG in its own client-side title bar. Use
+`leon --check .` for local event counts without a display.
 The [report tool](linux/README.md) is only for taking a snapshot to another machine.
 
 ## Where the signals come from
