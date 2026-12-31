@@ -7,7 +7,7 @@ pub(in crate::ui) enum Key {
     Start,
     Task,
     Record(String, String),
-    Tool(i64, Tools),
+    Tool(u64, i64, Tools),
     Context(String, String),
 }
 
@@ -15,14 +15,16 @@ impl Key {
     pub(super) fn of(s: Step<'_>) -> Self {
         match s {
             Step::Record(e) => Self::Record(e.repo.clone(), e.id.clone()),
-            Step::Tool(t, _) => Self::Tool(t.first, t.tools),
+            Step::Tool(t, _) => Self::Tool(t.id, t.first, t.tools),
             Step::Context(t) => Self::Context(t.repo.clone(), t.commit.clone()),
         }
     }
     fn matches(&self, s: Step<'_>) -> bool {
         match (self, s) {
             (Self::Record(repo, id), Step::Record(e)) => repo == &e.repo && id == &e.id,
-            (Self::Tool(at, name), Step::Tool(t, _)) => *at == t.first && *name == t.tools,
+            (Self::Tool(id, at, name), Step::Tool(t, _)) => {
+                *id == t.id && *at == t.first && *name == t.tools
+            }
             (Self::Context(repo, commit), Step::Context(t)) => {
                 *repo == t.repo && *commit == t.commit
             }
@@ -60,12 +62,24 @@ impl Drill {
 
     fn resolve<'a>(&self, steps: &[Step<'a>]) -> (Self, Option<Step<'a>>) {
         let mut focus = self.clone();
-        if self.key == Key::Latest {
-            focus.key = steps.last().copied().map_or(Key::Latest, Key::of);
-        }
-        let picked = steps.iter().copied().find(|s| focus.key.matches(*s));
+        let picked = if self.key == Key::Latest {
+            let picked = steps.last().copied();
+            focus.key = picked.map_or(Key::Latest, Key::of);
+            picked
+        } else {
+            steps.iter().copied().find(|s| focus.key.matches(*s))
+        };
         (focus, picked)
     }
+}
+
+fn diagnostic_lines(board: &Board, has_incomplete: bool, scan_label: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !board.gaps.is_empty() || has_incomplete {
+        lines.push(scan_label.to_owned());
+    }
+    lines.extend(board.process_diagnostics().map(str::to_owned));
+    lines
 }
 
 impl<F> Leon<F> {
@@ -134,9 +148,11 @@ impl<F> Leon<F> {
                 }
             }
         }
-        if !board.gaps.is_empty() || !self.data.incomplete.is_empty() {
-            lines.push("Partial coverage · missing sources".into());
-        }
+        lines.extend(diagnostic_lines(
+            board,
+            !self.data.incomplete.is_empty(),
+            "Partial coverage · missing sources",
+        ));
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
@@ -592,11 +608,12 @@ pub(super) fn page(
         cx,
         Some(&focus.key),
     ));
-    if !board.gaps.is_empty() || !data.incomplete.is_empty() {
-        body = body.child(label(
-            "Partial coverage · see All agents for missing sources",
-            RUST,
-        ));
+    for diagnostic in diagnostic_lines(
+        board,
+        !data.incomplete.is_empty(),
+        "Partial coverage · see All agents for missing sources",
+    ) {
+        body = body.child(label(diagnostic, RUST));
     }
     let top = row()
         .flex_none()
@@ -806,6 +823,7 @@ mod tests {
         let mut b = session();
         let worker = b.rows.get_mut("a").unwrap();
         let sample = super::Sample {
+            id: 0,
             first: 120,
             last: 125,
             tools: super::Tools(super::TOOLS.map(|t| t.0 == "cargo")),
@@ -885,6 +903,25 @@ mod tests {
             {"id":"a","started_at":100,"agent":["codex"],"intent":"Fix tests","pid_check":"alive","liveness":"active"},
             {"id":"b","started_at":90,"agent":["codex"],"intent":"Other work","pid_check":"alive","liveness":"active"}]}),false);
         board
+    }
+
+    fn cargo_tools() -> super::Tools {
+        super::Tools(super::TOOLS.map(|tool| tool.0 == "cargo"))
+    }
+
+    fn busy_process() -> super::ProcessSample {
+        super::ProcessSample::parse("10 1 toimija\n11 10 codex\n12 11 cargo\n")
+    }
+
+    fn observe_busy(board: &mut Board, sample: &super::ProcessSample, at: i64) {
+        let previous = board.clone();
+        super::observe_process_sample(board, Some(&previous), sample, at);
+    }
+
+    fn observe_running(board: &mut Board, running: Option<super::Tools>, at: i64) {
+        let previous = board.clone();
+        board.rows.get_mut("a").unwrap().running = running;
+        board.observe(Some(&previous), at);
     }
 
     #[test]
@@ -983,6 +1020,49 @@ mod tests {
     }
 
     #[test]
+    fn process_only_diagnostics_are_verbatim_not_partial_coverage() {
+        let mut v = crate::ui::tests::view();
+        v.switch(Tab::Live);
+        let mut board = session();
+        let error = "Running tools unavailable: ps failed".to_owned();
+        board.fail_process(error.clone());
+        let stale = "Current tool activity unknown; previous samples are stale.".to_owned();
+        assert_eq!(
+            super::diagnostic_lines(
+                &board,
+                false,
+                "Partial coverage · see All agents for missing sources"
+            ),
+            vec![error.clone(), stale.clone()]
+        );
+        v.board = Some(board);
+
+        let all = v.copy_text().unwrap();
+        assert!(v.route_key("enter"));
+        let detail = v.copy_text().unwrap();
+        for text in [&all, &detail] {
+            assert!(text.contains(&error), "{text}");
+            assert!(text.contains(&stale), "{text}");
+            assert!(!text.contains("Partial coverage"), "{text}");
+            assert!(!text.contains("missing sources"), "{text}");
+        }
+    }
+
+    #[test]
+    fn scan_and_process_diagnostics_keep_distinct_labels() {
+        let mut board = session();
+        board.gaps.insert("demo: scan gap".into());
+        let error = "Running tools unavailable: ps failed".to_owned();
+        board.fail_process(error.clone());
+        let scan = "Partial coverage · see All agents for missing sources".to_owned();
+        let stale = "Current tool activity unknown; previous samples are stale.".to_owned();
+        assert_eq!(
+            super::diagnostic_lines(&board, false, &scan),
+            vec![scan, error, stale]
+        );
+    }
+
+    #[test]
     fn task_stops_distinguish_agents_sharing_the_same_worktree() {
         let b = session();
         let data = Snapshot::default();
@@ -1034,6 +1114,81 @@ mod tests {
         let mut b = session();
         b.rows.get_mut("a").unwrap().task = "Different task".into();
         assert!(d.worker(&b).is_none());
+    }
+
+    #[test]
+    fn latest_drill_uses_identity_after_same_timestamp_fail_and_recovery() {
+        let mut board = session();
+        board.rows.get_mut("a").unwrap().pid = Some(10);
+        let busy = busy_process();
+        observe_busy(&mut board, &busy, 100);
+        let first = board.rows["a"].samples[0];
+
+        board.fail_process("ps failed".into());
+        observe_busy(&mut board, &busy, 100);
+
+        let samples = &board.rows["a"].samples;
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].id, first.id);
+        assert_eq!((samples[0].first, samples[0].tools), (100, first.tools));
+        assert_eq!((samples[1].first, samples[1].tools), (100, first.tools));
+        assert_ne!(samples[0].id, samples[1].id);
+        let second = samples[1];
+        let data = Snapshot::default();
+        let steps = super::route::steps(&board.rows["a"], "a", &data);
+
+        let latest = Drill::new("a", &board.rows["a"], Key::Latest);
+        let (focus, picked) = latest.resolve(&steps);
+        assert!(matches!(focus.key, Key::Tool(id, _, _) if id == second.id));
+        assert!(matches!(picked, Some(Step::Tool(sample, true)) if sample.id == second.id));
+
+        let old = Drill::new("a", &board.rows["a"], Key::of(Step::Tool(first, false)));
+        let (_, picked) = old.resolve(&steps);
+        assert!(matches!(picked, Some(Step::Tool(sample, false)) if sample.id == first.id));
+    }
+
+    #[test]
+    fn repeated_clamped_samples_keep_distinct_drill_identities() {
+        use std::collections::BTreeSet;
+
+        let mut board = session();
+        let tools = cargo_tools();
+        observe_running(&mut board, Some(tools), 110);
+        observe_running(&mut board, None, 110);
+        observe_running(&mut board, Some(tools), 105);
+        observe_running(&mut board, None, 105);
+        observe_running(&mut board, Some(tools), 104);
+        observe_running(&mut board, None, 103);
+
+        let samples = &board.rows["a"].samples;
+        assert_eq!(samples.len(), 3);
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.first == 110 && sample.tools == tools)
+        );
+        assert_eq!(
+            samples
+                .iter()
+                .map(|sample| sample.id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3
+        );
+        assert_eq!(board.rows["a"].sample_floor, 110);
+        let newest = samples[2];
+        let middle = samples[1];
+        let data = Snapshot::default();
+        let steps = super::route::steps(&board.rows["a"], "a", &data);
+
+        let latest = Drill::new("a", &board.rows["a"], Key::Latest);
+        let (focus, picked) = latest.resolve(&steps);
+        assert!(matches!(focus.key, Key::Tool(id, _, _) if id == newest.id));
+        assert!(matches!(picked, Some(Step::Tool(sample, false)) if sample.id == newest.id));
+
+        let pinned = Drill::new("a", &board.rows["a"], Key::of(Step::Tool(middle, false)));
+        let (_, picked) = pinned.resolve(&steps);
+        assert!(matches!(picked, Some(Step::Tool(sample, false)) if sample.id == middle.id));
     }
 
     #[test]

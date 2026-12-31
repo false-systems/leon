@@ -11,6 +11,7 @@ use notify::{
 use std::{
     collections::BTreeMap,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -26,14 +27,31 @@ pub struct WatchTarget {
     recursive: RecursiveMode,
 }
 
+/// Return metadata for the object a watch follows, not for the final symlink
+/// itself. Dangling links stay unwatched until a later target scan resolves them.
+fn target_metadata(path: &Path) -> Option<fs::Metadata> {
+    fs::metadata(path).ok()
+}
+
 fn directory(targets: &mut Vec<WatchTarget>, path: PathBuf, recursive: RecursiveMode) {
-    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+    if target_metadata(&path).is_some_and(|meta| meta.is_dir()) {
         targets.push(WatchTarget { path, recursive });
     }
 }
 
 fn file(targets: &mut Vec<WatchTarget>, path: PathBuf) {
-    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+    if target_metadata(&path).is_some_and(|meta| meta.is_file()) {
+        targets.push(WatchTarget {
+            path,
+            recursive: RecursiveMode::NonRecursive,
+        });
+    }
+}
+
+/// Watch one consumed file or metadata directory without subscribing to every
+/// sibling in its parent. New entries are picked up by the fallback reconcile.
+fn entry(targets: &mut Vec<WatchTarget>, path: PathBuf) {
+    if target_metadata(&path).is_some() {
         targets.push(WatchTarget {
             path,
             recursive: RecursiveMode::NonRecursive,
@@ -78,10 +96,103 @@ fn send_notification(pending: &AtomicBool, sender: &Sender<()>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ActiveWatch {
+    recursive: RecursiveMode,
+    identity: Option<(u64, u64)>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug)]
+struct RecordedEvent {
+    sequence: u64,
+    event: notify::Event,
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    target_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+trait WatchOperations {
+    fn watch(&mut self, path: &Path, recursive: RecursiveMode) -> notify::Result<()>;
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()>;
+}
+
+impl WatchOperations for RecommendedWatcher {
+    fn watch(&mut self, path: &Path, recursive: RecursiveMode) -> notify::Result<()> {
+        Watcher::watch(self, path, recursive)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        Watcher::unwatch(self, path)
+    }
+}
+
+fn unwatch_confirms_removal(error: &notify::Error) -> bool {
+    matches!(
+        &error.kind,
+        notify::ErrorKind::WatchNotFound | notify::ErrorKind::PathNotFound
+    )
+}
+
+fn reconcile_watches<W: WatchOperations>(
+    watcher: &mut W,
+    targets: Vec<WatchTarget>,
+    active: &mut BTreeMap<PathBuf, ActiveWatch>,
+    warnings: &mut Vec<String>,
+) {
+    let desired = desired(targets);
+    let removed: Vec<_> = active
+        .keys()
+        .filter(|path| !desired.contains_key(*path))
+        .cloned()
+        .collect();
+    for path in removed {
+        match watcher.unwatch(&path) {
+            Ok(()) => {
+                active.remove(&path);
+            }
+            Err(error) if unwatch_confirms_removal(&error) => {
+                // The kernel already removed this watch. Forget it so stale
+                // bookkeeping cannot suppress a later rewatch of the path.
+                active.remove(&path);
+            }
+            Err(error) => warnings.push(format!("Cannot unwatch {}: {error}", path.display())),
+        }
+    }
+    for (path, recursive) in &desired {
+        // Atomic replacement can remove the kernel watch even though the
+        // path and recursion mode are unchanged. Follow symlinks and track
+        // the watched object's identity so reconciliation reinstalls it.
+        let identity = file_identity(path);
+        if identity.is_some()
+            && active.get(path).is_some_and(|current| {
+                current.recursive == *recursive && current.identity == identity
+            })
+        {
+            continue;
+        }
+        match watcher.watch(path, *recursive) {
+            Ok(()) => {
+                active.insert(
+                    path.clone(),
+                    ActiveWatch {
+                        recursive: *recursive,
+                        identity,
+                    },
+                );
+            }
+            Err(error) => warnings.push(format!("Cannot watch {}: {error}", path.display())),
+        }
+    }
+}
+
 pub struct Watch {
     watcher: Option<RecommendedWatcher>,
-    active: BTreeMap<PathBuf, RecursiveMode>,
+    active: BTreeMap<PathBuf, ActiveWatch>,
     receiver: Receiver<()>,
+    #[cfg(all(test, target_os = "linux"))]
+    events: Receiver<RecordedEvent>,
     pending: Arc<AtomicBool>,
     warnings: Vec<String>,
 }
@@ -89,16 +200,26 @@ pub struct Watch {
 impl Watch {
     pub fn new(targets: Vec<WatchTarget>) -> Self {
         let (sender, receiver) = mpsc::channel();
+        #[cfg(all(test, target_os = "linux"))]
+        let (event_sender, event_receiver) = mpsc::channel();
         let pending = Arc::new(AtomicBool::new(false));
         let callback_pending = pending.clone();
+        #[cfg(all(test, target_os = "linux"))]
+        let event_sequence = std::sync::atomic::AtomicU64::new(0);
         let mut warnings = Vec::new();
         let watcher =
             match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
                 match result {
-                    Ok(event) if should_notify(&event) => {
-                        send_notification(&callback_pending, &sender);
+                    Ok(event) => {
+                        if should_notify(&event) {
+                            send_notification(&callback_pending, &sender);
+                        }
+                        #[cfg(all(test, target_os = "linux"))]
+                        {
+                            let sequence = event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = event_sender.send(RecordedEvent { sequence, event });
+                        }
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         eprintln!("leon: filesystem watcher: {error}");
                         send_notification(&callback_pending, &sender);
@@ -115,6 +236,8 @@ impl Watch {
             watcher,
             active: BTreeMap::new(),
             receiver,
+            #[cfg(all(test, target_os = "linux"))]
+            events: event_receiver,
             pending,
             warnings,
         };
@@ -131,37 +254,12 @@ impl Watch {
             return;
         }
         self.warnings.clear();
-        let desired = desired(targets);
-        let watcher = self.watcher.as_mut().unwrap();
-        let removed: Vec<_> = self
-            .active
-            .keys()
-            .filter(|path| !desired.contains_key(*path))
-            .cloned()
-            .collect();
-        for path in removed {
-            match watcher.unwatch(&path) {
-                Ok(()) => {
-                    self.active.remove(&path);
-                }
-                Err(error) => self
-                    .warnings
-                    .push(format!("Cannot unwatch {}: {error}", path.display())),
-            }
-        }
-        for (path, recursive) in &desired {
-            if self.active.get(path) == Some(recursive) {
-                continue;
-            }
-            match watcher.watch(path, *recursive) {
-                Ok(()) => {
-                    self.active.insert(path.clone(), *recursive);
-                }
-                Err(error) => self
-                    .warnings
-                    .push(format!("Cannot watch {}: {error}", path.display())),
-            }
-        }
+        reconcile_watches(
+            self.watcher.as_mut().unwrap(),
+            targets,
+            &mut self.active,
+            &mut self.warnings,
+        );
     }
 
     /// Rearm before draining so an event arriving during the drain either is
@@ -224,7 +322,7 @@ impl Debounce {
 pub fn board_targets(sources: &Sources, workspace: Option<&Path>) -> Vec<WatchTarget> {
     let mut targets = Vec::new();
     for (_, checkout) in sources.checkouts() {
-        directory(&mut targets, checkout.clone(), RecursiveMode::NonRecursive);
+        entry(&mut targets, checkout.join(".git"));
         directory(
             &mut targets,
             checkout.join(".toimija"),
@@ -237,7 +335,9 @@ pub fn board_targets(sources: &Sources, workspace: Option<&Path>) -> Vec<WatchTa
         );
     }
     for common in sources.common_roots() {
-        directory(&mut targets, common.clone(), RecursiveMode::NonRecursive);
+        entry(&mut targets, common.join("HEAD"));
+        entry(&mut targets, common.join("packed-refs"));
+        entry(&mut targets, common.join("config"));
         directory(&mut targets, common.join("refs"), RecursiveMode::Recursive);
         directory(
             &mut targets,
@@ -271,19 +371,14 @@ pub fn board_targets(sources: &Sources, workspace: Option<&Path>) -> Vec<WatchTa
 pub fn event_targets(sources: &Sources) -> Vec<WatchTarget> {
     let mut targets = Vec::new();
     for common in sources.common_roots() {
-        directory(&mut targets, common.clone(), RecursiveMode::NonRecursive);
-        directory(
-            &mut targets,
-            common.join("false"),
-            RecursiveMode::NonRecursive,
-        );
+        entry(&mut targets, common.join("HEAD"));
+        entry(&mut targets, common.join("packed-refs"));
         directory(
             &mut targets,
             common.join("false/occurrences"),
             RecursiveMode::NonRecursive,
         );
         directory(&mut targets, common.join("refs"), RecursiveMode::Recursive);
-        file(&mut targets, common.join("HEAD"));
     }
     let knowledge = sources.knowledge_root();
     directory(
@@ -314,6 +409,27 @@ pub fn event_targets(sources: &Sources) -> Vec<WatchTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    #[derive(Default)]
+    struct FakeWatcher {
+        unwatch_result: Option<notify::Result<()>>,
+        unwatched: Vec<PathBuf>,
+        watched: Vec<(PathBuf, RecursiveMode)>,
+    }
+
+    impl WatchOperations for FakeWatcher {
+        fn watch(&mut self, path: &Path, recursive: RecursiveMode) -> notify::Result<()> {
+            self.watched.push((path.to_path_buf(), recursive));
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.unwatched.push(path.to_path_buf());
+            self.unwatch_result.take().unwrap_or(Ok(()))
+        }
+    }
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -327,6 +443,26 @@ mod tests {
         WatchTarget {
             path: path.to_path_buf(),
             recursive,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_recorded_event(
+        watch: &Watch,
+        description: &str,
+        predicate: impl Fn(&RecordedEvent) -> bool,
+    ) -> RecordedEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = Instant::now();
+            assert!(now < deadline, "timed out waiting for {description}");
+            let recorded = watch
+                .events
+                .recv_timeout(deadline.saturating_duration_since(now))
+                .unwrap_or_else(|error| panic!("failed waiting for {description}: {error}"));
+            if predicate(&recorded) {
+                return recorded;
+            }
         }
     }
 
@@ -395,16 +531,241 @@ mod tests {
         let pending = Arc::new(AtomicBool::new(false));
         send_notification(&pending, &sender);
         assert!(receiver.try_recv().is_ok());
+        #[cfg(target_os = "linux")]
+        let (_event_sender, events) = mpsc::channel();
         let watch = Watch {
             watcher: None,
             active: BTreeMap::new(),
             receiver,
+            #[cfg(target_os = "linux")]
+            events,
             pending,
             warnings: vec![],
         };
 
         assert!(watch.take());
         assert!(!watch.take());
+    }
+
+    fn assert_missing_unwatch_allows_rewatch(kind: notify::ErrorKind) {
+        let root = temp("missing-unwatch");
+        let path = root.join("state");
+        fs::create_dir_all(&path).unwrap();
+        let recursive = RecursiveMode::NonRecursive;
+        let mut active = BTreeMap::new();
+        active.insert(
+            path.clone(),
+            ActiveWatch {
+                recursive,
+                identity: file_identity(&path),
+            },
+        );
+        let mut watcher = FakeWatcher {
+            unwatch_result: Some(Err(notify::Error::new(kind))),
+            ..FakeWatcher::default()
+        };
+        let mut warnings = Vec::new();
+
+        reconcile_watches(&mut watcher, vec![], &mut active, &mut warnings);
+        assert!(!active.contains_key(&path));
+        assert_eq!(watcher.unwatched, vec![path.clone()]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        reconcile_watches(
+            &mut watcher,
+            vec![target(&path, recursive)],
+            &mut active,
+            &mut warnings,
+        );
+        assert_eq!(watcher.watched, vec![(path.clone(), recursive)]);
+        assert!(active.contains_key(&path));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn watch_not_found_unwatch_allows_a_later_rewatch() {
+        assert_missing_unwatch_allows_rewatch(notify::ErrorKind::WatchNotFound);
+    }
+
+    #[test]
+    fn path_not_found_unwatch_allows_a_later_rewatch() {
+        assert_missing_unwatch_allows_rewatch(notify::ErrorKind::PathNotFound);
+    }
+
+    #[test]
+    fn watch_targets_exclude_broad_checkout_and_git_roots() {
+        let root = temp("targets");
+        fs::create_dir(&root).unwrap();
+        let initialized = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(root.join(".git/packed-refs"), "").unwrap();
+        fs::create_dir_all(root.join(".git/false/occurrences")).unwrap();
+        fs::create_dir_all(root.join("knowledge/occurrences")).unwrap();
+        let sources = Sources::new(vec![root.clone()], root.join("knowledge"));
+        let common = root.join(".git");
+
+        let board = board_targets(&sources, None);
+        assert!(!board.iter().any(|target| target.path == root));
+        assert!(board.iter().any(|target| target.path == common));
+        assert!(
+            board
+                .iter()
+                .any(|target| target.path == common.join("HEAD"))
+        );
+        assert!(
+            board
+                .iter()
+                .any(|target| target.path == common.join("packed-refs"))
+        );
+
+        let events = event_targets(&sources);
+        assert!(!events.iter().any(|target| target.path == root));
+        assert!(!events.iter().any(|target| target.path == common));
+        assert!(
+            !events
+                .iter()
+                .any(|target| target.path == common.join("false"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|target| target.path == common.join("HEAD"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|target| target.path == common.join("packed-refs"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|target| target.path == common.join("false/occurrences"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_targets_follow_final_symlinks_and_exclude_dangling_links() {
+        let root = temp("file-symlink");
+        fs::create_dir(&root).unwrap();
+        let actual = root.join("actual");
+        fs::write(&actual, "contents\n").unwrap();
+        let link = root.join("link");
+        symlink(&actual, &link).unwrap();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        fs::create_dir(root.join("directory")).unwrap();
+        let directory_link = root.join("directory-link");
+        symlink(root.join("directory"), &directory_link).unwrap();
+
+        let mut targets = Vec::new();
+        file(&mut targets, link.clone());
+        file(&mut targets, dangling);
+        file(&mut targets, directory_link);
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].path, link);
+        assert_eq!(targets[0].recursive, RecursiveMode::NonRecursive);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_targets_follow_final_symlinks_and_exclude_dangling_links() {
+        let root = temp("directory-symlink");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("actual")).unwrap();
+        let link = root.join("link");
+        symlink(root.join("actual"), &link).unwrap();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        fs::write(root.join("file"), "contents\n").unwrap();
+        let file_link = root.join("file-link");
+        symlink(root.join("file"), &file_link).unwrap();
+
+        let mut targets = Vec::new();
+        directory(&mut targets, link.clone(), RecursiveMode::Recursive);
+        directory(&mut targets, dangling, RecursiveMode::NonRecursive);
+        directory(&mut targets, file_link, RecursiveMode::NonRecursive);
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].path, link);
+        assert_eq!(targets[0].recursive, RecursiveMode::Recursive);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_targets_exclude_dangling_symlinks() {
+        let root = temp("entry-symlink");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("actual"), "contents\n").unwrap();
+        let link = root.join("link");
+        symlink(root.join("actual"), &link).unwrap();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+
+        let mut targets = Vec::new();
+        entry(&mut targets, link.clone());
+        entry(&mut targets, dangling);
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].path, link);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_follows_symlink_retargets_and_drops_dangling_links() {
+        let root = temp("retarget-symlink");
+        fs::create_dir(&root).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::write(&first, "first\n").unwrap();
+        fs::write(&second, "second\n").unwrap();
+        let link = root.join("link");
+        symlink(&first, &link).unwrap();
+        let mut targets = Vec::new();
+        file(&mut targets, link.clone());
+        assert_eq!(targets.len(), 1, "{targets:?}");
+
+        let mut watcher = FakeWatcher::default();
+        let mut active = BTreeMap::new();
+        let mut warnings = Vec::new();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert_eq!(watcher.watched.len(), 1);
+        assert_eq!(active[&link].identity, file_identity(&first));
+
+        let next = root.join("link.new");
+        symlink(&second, &next).unwrap();
+        fs::rename(&next, &link).unwrap();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert_eq!(watcher.watched.len(), 2);
+        assert_eq!(active[&link].identity, file_identity(&second));
+
+        symlink(root.join("missing"), &next).unwrap();
+        fs::rename(&next, &link).unwrap();
+        let mut dangling_targets = Vec::new();
+        file(&mut dangling_targets, link.clone());
+        assert!(dangling_targets.is_empty());
+        reconcile_watches(&mut watcher, dangling_targets, &mut active, &mut warnings);
+        assert!(!active.contains_key(&link));
+        assert_eq!(watcher.unwatched, vec![link.clone()]);
+
+        symlink(&first, &next).unwrap();
+        fs::rename(&next, &link).unwrap();
+        let mut recovered_targets = Vec::new();
+        file(&mut recovered_targets, link.clone());
+        reconcile_watches(&mut watcher, recovered_targets, &mut active, &mut warnings);
+        assert_eq!(watcher.watched.len(), 3);
+        assert_eq!(active[&link].identity, file_identity(&first));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -418,6 +779,46 @@ mod tests {
             .receiver()
             .recv_timeout(Duration::from_secs(5))
             .expect("filesystem notification");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reconcile_rewatches_an_atomically_replaced_file() {
+        use notify::event::ModifyKind;
+
+        let root = temp("atomic-replace");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("HEAD");
+        fs::write(&file, "first\n").unwrap();
+        let mut watch = Watch::new(vec![target(&file, RecursiveMode::NonRecursive)]);
+        assert!(watch.warnings().is_empty(), "{:?}", watch.warnings());
+
+        let replacement = root.join("HEAD.new");
+        fs::write(&replacement, "second\n").unwrap();
+        fs::rename(&replacement, &file).unwrap();
+        let replaced =
+            wait_for_recorded_event(&watch, "the old watch's replacement event", |recorded| {
+                recorded.event.paths.iter().any(|path| path == &file)
+                    && matches!(
+                        &recorded.event.kind,
+                        EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_)
+                    )
+            });
+        watch.reconcile(vec![target(&file, RecursiveMode::NonRecursive)]);
+        assert!(watch.warnings().is_empty(), "{:?}", watch.warnings());
+
+        // The raw stream bypasses unit-notification coalescing. Since the old
+        // contents were written before watching and the replacement at another
+        // path, a newer data event for this exact path proves this write was seen.
+        fs::write(&file, "third\n").unwrap();
+        wait_for_recorded_event(&watch, "the post-replacement data event", |recorded| {
+            recorded.sequence > replaced.sequence
+                && recorded.event.paths.len() == 1
+                && recorded.event.paths[0] == file
+                && matches!(&recorded.event.kind, EventKind::Modify(ModifyKind::Data(_)))
+        });
+        drop(watch);
         fs::remove_dir_all(root).unwrap();
     }
 

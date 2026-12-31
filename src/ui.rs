@@ -1230,14 +1230,20 @@ pub fn open(
                             Debounce::new(Duration::from_secs(5), Duration::from_millis(100));
                         let mut last_process: Option<Result<live::ProcessSample, String>> = None;
                         let mut last_process_at: Option<Instant> = None;
+                        let mut last_activity_paint: Option<Instant> = None;
+                        // The first debounced read installs the board and derives
+                        // this gate from its actual rows; never sample an initial void.
+                        let mut board_active = false;
                         loop {
                             let now = Instant::now();
                             if watch.take() {
                                 debounce.mark(now);
                             }
-                            if last_process_at.is_none_or(|at| {
-                                now.saturating_duration_since(at) >= Duration::from_millis(200)
-                            }) {
+                            if board_active
+                                && last_process_at.is_none_or(|at| {
+                                    now.saturating_duration_since(at) >= Duration::from_millis(200)
+                                })
+                            {
                                 let sampled = cx
                                     .background_executor()
                                     .spawn(async { live::process_sample() })
@@ -1257,22 +1263,47 @@ pub fn open(
                                 }
                                 if session_changed {
                                     debounce.mark(Instant::now());
-                                } else if activity_changed && let Ok(current) = &sampled {
+                                }
+                                if let Err(error) = &sampled {
+                                    let error = format!("Running tools unavailable: {error}");
+                                    if weak
+                                        .update(cx, move |v: &mut Leon, cx| {
+                                            if let Some(board) = &mut v.board
+                                                && board.fail_process(error)
+                                                && v.tab == Tab::Live
+                                            {
+                                                cx.notify();
+                                            }
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                if let Ok(current) = &sampled {
                                     let applied = current.clone();
+                                    let observed_at = Instant::now();
+                                    let observed_unix = chrono::DateTime::<chrono::Utc>::from(
+                                        std::time::SystemTime::now(),
+                                    )
+                                    .timestamp();
+                                    let paint = activity_changed
+                                        || last_activity_paint.is_none_or(|at| {
+                                            observed_at.saturating_duration_since(at)
+                                                >= Duration::from_secs(1)
+                                        });
                                     if weak
                                         .update(cx, move |v: &mut Leon, cx| {
                                             let previous = v.board.clone();
                                             if let Some(mut board) = v.board.take() {
-                                                applied.apply_to(&mut board);
-                                                board.observe(
+                                                let recovered = live::observe_process_sample(
+                                                    &mut board,
                                                     previous.as_ref(),
-                                                    chrono::DateTime::<chrono::Utc>::from(
-                                                        std::time::SystemTime::now(),
-                                                    )
-                                                    .timestamp(),
+                                                    &applied,
+                                                    observed_unix,
                                                 );
                                                 v.board = Some(board);
-                                                if v.tab == Tab::Live {
+                                                if v.tab == Tab::Live && (paint || recovered) {
                                                     cx.notify();
                                                 }
                                             }
@@ -1280,6 +1311,9 @@ pub fn open(
                                         .is_err()
                                     {
                                         break;
+                                    }
+                                    if paint {
+                                        last_activity_paint = Some(observed_at);
                                     }
                                 }
                                 last_process = Some(sampled);
@@ -1294,6 +1328,15 @@ pub fn open(
                                         live::Board::read(&read_paths, read_workspace.as_deref())
                                     })
                                     .await;
+                                board_active = board.has_rows();
+                                if !board_active {
+                                    // No sampler will run to advance an old activity
+                                    // history while the board is empty. Start fresh
+                                    // if a row appears later instead of showing stale state.
+                                    last_process = None;
+                                    last_process_at = None;
+                                    last_activity_paint = None;
+                                }
                                 watch.reconcile(refresh::board_targets(
                                     &board_sources,
                                     workspace.as_deref(),
@@ -1319,7 +1362,7 @@ pub fn open(
                                 }
                                 debounce.complete(Instant::now());
                             }
-                            Timer::after(Duration::from_millis(25)).await;
+                            Timer::after(Duration::from_millis(50)).await;
                         }
                     })
                     .detach();
@@ -1379,7 +1422,7 @@ pub fn open(
                                 previous = Some((fresh, read_at));
                                 debounce.complete(Instant::now());
                             }
-                            Timer::after(Duration::from_millis(25)).await;
+                            Timer::after(Duration::from_millis(50)).await;
                         }
                     })
                     .detach();
