@@ -4,3 +4,5 @@
 /scripts/vendor-false-protocol.sh -text
 /scripts/sdlc-vendor/** -text
 /scripts/false-protocol-vendor/** -text
+# Copied contract fixtures are exact bytes: the provenance note pins them.
+/fixtures/** -text

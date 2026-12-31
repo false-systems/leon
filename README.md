@@ -140,7 +140,9 @@ only when the record names that session. A nearby commit can be useful
 context without being that agent’s work.
 
 **Local by design.** Leon reads local records, never conversations. It
-runs while the window is open. No server, account or automatic sync.
+runs while the window is open, with no server or automatic sync. The Express
+PR-status refresh is the bounded, read-only GitHub exception described in the
+[field guide](docs/guide.md); the Linux report and `--check` make no network read.
 
 [Follow workspace repos](docs/guide.md#workspace-repos) ·
 [Read the map](docs/guide.md#history) ·

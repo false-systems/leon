@@ -205,6 +205,11 @@ fn tool_activity_with(
             let Some((parent, process_name)) = processes.get(&current) else {
                 break;
             };
+            if process_name == "leon" {
+                // Leon's own bounded readers observe work; they are not
+                // tool activity performed by the Toimija session above it.
+                break;
+            }
             if process_name == "toimija" {
                 activity.entry(current).or_insert_with(Tools::default).0[step] = true;
                 break;
@@ -970,6 +975,14 @@ mod tests {
                     && evidence.contains("Sykli")
             );
         }
+    }
+
+    #[test]
+    fn leon_pr_status_sykli_is_not_agent_activity() {
+        let sample = super::ProcessSample::parse(
+            "10 1 toimija\n11 10 codex\n12 11 cargo\n20 10 leon\n21 20 sykli\n",
+        );
+        assert_eq!(sample.activity.get(&10), Some(&tool("cargo")));
     }
 
     #[test]
