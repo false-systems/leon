@@ -2980,6 +2980,7 @@ dependencies = [
  "chrono",
  "gpui",
  "image",
+ "libc",
  "notify",
  "rusqlite",
  "serde_json",

@@ -5,10 +5,10 @@
 //! a shorter answer taken as the whole. Two mechanisms bound what a
 //! misbehaving child tree can hold, because leon is long-lived and a
 //! leak accumulates on every refresh: the group kill takes descendants
-//! down with the child, and the drains read non-blocking with their own
-//! deadline, so even a descendant that escaped the group (a new session)
-//! cannot hold a drain thread or an fd past the bound (review rounds 1
-//! and 2). Leon is a display tool, not a gate: callers degrade the
+//! down with the child, and each drain polls its solely owned pipe only
+//! until the same absolute deadline, so even a descendant that escaped the
+//! group (a new session) cannot hold a drain thread or an fd past the bound
+//! (review rounds 1 and 2). Leon is a display tool, not a gate: callers degrade the
 //! display on the said error (a warning, a gap note, an absent row)
 //! rather than failing closed, exactly as they already degrade on a
 //! spawn failure.
@@ -33,68 +33,140 @@ pub(crate) const CHILD_WAITS: Duration = Duration::from_secs(10);
 /// What a capped drain hands back: the bytes read, or the say.
 type Arriving = mpsc::Receiver<Result<Vec<u8>, String>>;
 
-/// Put a pipe read end into non-blocking mode so its drain can give up
-/// at the deadline even while something still holds the write end
-/// (review round 2, look): a blocked read cannot be interrupted from
-/// outside, but a non-blocking one returns WouldBlock and the drain
-/// loop can stop itself. No libc crate — two foreign calls, the
-/// journal.rs pattern. A failed setup is said, never ignored: a
-/// blocking drain would hold its thread and fd past the deadline
-/// exactly when a descendant escapes the group kill (review round 3,
-/// look).
+/// A drain remains owned until its thread has exited. Dropping this guard
+/// cancels polling and joins the thread, so an early wait error cannot release
+/// a caller's concurrency slot while pipe fds and buffers are still alive.
+struct Drain {
+    result: Arriving,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drain {
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+static ACTIVE_DRAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+struct ActiveDrain;
+
+#[cfg(test)]
+impl ActiveDrain {
+    fn new() -> Self {
+        ACTIVE_DRAINS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveDrain {
+    fn drop(&mut self) {
+        ACTIVE_DRAINS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait until a pipe can be read without blocking, or until the absolute
+/// deadline. Each pipe has exactly one reader, so readiness cannot be stolen
+/// by a competing consumer before the read. This needs no post-spawn fcntl
+/// setup: setup time cannot restart or extend a caller's deadline.
 #[cfg(unix)]
-fn set_nonblocking(fd: std::os::unix::io::RawFd, who: &str) -> Result<(), String> {
-    #[cfg(test)]
-    if std::env::var_os("LEON_CHILD_TEST_FAIL_SETUP").is_some() {
-        // Test hook for the re-exec vector below: the re-exec pattern
-        // keeps the injection away from parallel tests (review round 5,
-        // look).
-        return Err(format!("{who}: injected setup failure (test hook)"));
+fn wait_readable(
+    fd: std::os::unix::io::RawFd,
+    deadline: Instant,
+    who: &str,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        let left = deadline.saturating_duration_since(now);
+        let millis = left.as_millis().min(i32::MAX as u128) as i32;
+        // Round up so a sub-millisecond remainder cannot become a busy loop.
+        // Short slices let Drain::stop wake and join a drain on an early return.
+        let timeout = (if left.as_nanos() > millis as u128 * 1_000_000 && millis < i32::MAX {
+            millis + 1
+        } else {
+            millis
+        })
+        .min(10);
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if ready > 0 {
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(format!(
+                    "{who}: polling its output gave an invalid descriptor"
+                ));
+            }
+            return Ok(Instant::now() < deadline);
+        }
+        if ready == 0 {
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("{who}: polling its output: {error}"));
     }
-    unsafe extern "C" {
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    }
-    const F_GETFL: i32 = 3;
-    const F_SETFL: i32 = 4;
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: i32 = 0x4;
-    #[cfg(not(target_os = "macos"))]
-    const O_NONBLOCK: i32 = 0x800;
-    let flags = unsafe { fcntl(fd, F_GETFL) };
-    if flags < 0 {
-        return Err(format!(
-            "{who}: cannot read the pipe's flags (fcntl F_GETFL failed), so the drain's deadline would not hold; said"
-        ));
-    }
-    if unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
-        return Err(format!(
-            "{who}: cannot make the pipe non-blocking (fcntl F_SETFL failed), so the drain's deadline would not hold; said"
-        ));
-    }
-    Ok(())
 }
 
 /// Drain `from` on a thread of its own, reading at most `cap` bytes and
 /// giving up at `deadline`. Past the cap the flag is set so the wait loop
 /// can kill the child promptly instead of waiting out the deadline
-/// against a full pipe, and the result is the over-cap say. On unix the
-/// read end is non-blocking (set by the caller), so a writer that keeps
-/// the pipe open past the deadline — a descendant that escaped the group
-/// kill — cannot hold this thread or its fd past the bound either: the
-/// loop sees WouldBlock, checks the deadline and stops itself (review
-/// round 2, look).
+/// against a full pipe, and the result is the over-cap say. On Unix,
+/// `poll` bounds the wait before every read; one reader owns each pipe, so
+/// the subsequent read cannot block waiting for readiness to arrive.
+#[cfg(unix)]
 fn drain_capped(
-    mut from: impl Read + Send + 'static,
+    mut from: impl Read + AsRawFd + Send + 'static,
     cap: usize,
     over: Arc<AtomicBool>,
     who: String,
     deadline: Instant,
-) -> Arriving {
+) -> Drain {
     let (done, result) = mpsc::channel();
-    std::thread::spawn(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_reader = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        #[cfg(test)]
+        let _active = ActiveDrain::new();
         let mut bytes = Vec::new();
         let mut piece = [0u8; 64 * 1024];
         let result = loop {
+            match wait_readable(from.as_raw_fd(), deadline, &who, &cancel_reader) {
+                Ok(true) => {}
+                Ok(false) => {
+                    break Err(format!(
+                        "{who}'s output did not finish within the bound; said as a gap"
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
             // Read only the remaining allowance (cap + 1 - held), and
             // reserve exactly that much: Vec's geometric growth would
             // otherwise double the allocation to 2x cap when the overflow
@@ -113,31 +185,40 @@ fn drain_capped(
                         ));
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        break Err(format!(
-                            "{who}'s output did not finish within the bound; said as a gap"
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) => {}
                 Err(error) => break Err(format!("{who}: reading its output: {error}")),
             }
         };
         // The receiver is gone when the wait was given up: nothing to tell.
         let _ = done.send(result);
     });
-    result
+    Drain {
+        result,
+        cancel,
+        handle: Some(handle),
+    }
 }
 
-/// Collect a drain's result within the remaining deadline.
+#[cfg(not(unix))]
+compile_error!("leon child processes require Unix pollable pipes");
+
+/// Collect a drain's result within the remaining deadline. Even an
+/// already-queued result is late when the deadline has passed.
 fn collect(result: &Arriving, deadline: Instant, who: &str) -> Result<Vec<u8>, String> {
+    let expired = || {
+        format!("{who} ended, but something it started still holds its output at the time limit")
+    };
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
     let left = deadline.saturating_duration_since(Instant::now());
     match result.recv_timeout(left) {
-        Ok(done) => done,
-        Err(_) => Err(format!(
-            "{who} ended, but something it started still holds its output at the time limit"
-        )),
+        Ok(done) if Instant::now() < deadline => done,
+        Ok(_) | Err(_) => Err(expired()),
     }
 }
 
@@ -145,8 +226,8 @@ fn collect(result: &Arriving, deadline: Instant, who: &str) -> Result<Vec<u8>, S
 /// kill takes descendants down with the child so the pipes reach EOF and
 /// the readers finish (review round 1, blocking). A descendant that
 /// moved itself to another process group escapes the kill and survives
-/// as a process; the non-blocking drains still bound our own threads and
-/// fds at the deadline (review round 2, look).
+/// as a process; the polled drains still bound our own threads and fds at
+/// the deadline (review round 2, look).
 #[cfg(unix)]
 fn stop(child: &mut Child) {
     unsafe extern "C" {
@@ -171,34 +252,37 @@ fn stop(child: &mut Child) {
 /// stdout and stderr. On timeout or over-cap the child's group is killed,
 /// the child reaped and the failure returned saying so.
 pub(crate) fn wait_bounded(
-    mut child: Child,
+    child: Child,
     who: &str,
     waits: Duration,
     cap: usize,
 ) -> Result<Output, String> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("{who}'s stdout is piped"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| format!("{who}'s stderr is piped"))?;
-    // The child is already spawned at this point: a failed setup must
-    // not return through `?` and leave it running without a deadline and
-    // unreaped — stop it first (review round 4, blocking).
-    #[cfg(unix)]
-    {
-        if let Err(error) = set_nonblocking(stdout.as_raw_fd(), who)
-            .and_then(|()| set_nonblocking(stderr.as_raw_fd(), who))
-        {
-            stop(&mut child);
-            return Err(error);
-        }
+    wait_until(child, who, Instant::now() + waits, cap, waits)
+}
+
+/// Wait against an absolute deadline. In particular, do not derive a fresh
+/// deadline after spawning or preparing the drains: related callers supply
+/// one clock for the whole operation.
+fn wait_until(
+    mut child: Child,
+    who: &str,
+    deadline: Instant,
+    cap: usize,
+    waits: Duration,
+) -> Result<Output, String> {
+    if Instant::now() >= deadline {
+        stop(&mut child);
+        return Err(format!("{who} did not answer within {} s", waits.as_secs()));
     }
+    let Some(stdout) = child.stdout.take() else {
+        stop(&mut child);
+        return Err(format!("{who}'s stdout is piped"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        stop(&mut child);
+        return Err(format!("{who}'s stderr is piped"));
+    };
     let over = Arc::new(AtomicBool::new(false));
-    let started = Instant::now();
-    let deadline = started + waits;
     let reader = drain_capped(stdout, cap, over.clone(), who.to_string(), deadline);
     let said = drain_capped(stderr, cap, over.clone(), who.to_string(), deadline);
     // Poll with a short backoff: a flat 50 ms sleep would add up to 50 ms
@@ -206,6 +290,10 @@ pub(crate) fn wait_bounded(
     // refresh (review round 1, look).
     let mut nap = Duration::from_millis(1);
     let status = loop {
+        if Instant::now() >= deadline {
+            stop(&mut child);
+            return Err(format!("{who} did not answer within {} s", waits.as_secs()));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
@@ -220,30 +308,30 @@ pub(crate) fn wait_bounded(
                 "{who} wrote more than {cap} bytes on a stream; stopped and said"
             ));
         }
-        if started.elapsed() > waits {
-            stop(&mut child);
-            return Err(format!("{who} did not answer within {} s", waits.as_secs()));
-        }
-        std::thread::sleep(nap);
+        std::thread::sleep(nap.min(deadline.saturating_duration_since(Instant::now())));
         nap = (nap * 2).min(Duration::from_millis(8));
     };
-    // The same deadline covers reading what it printed: a process it
-    // started may hold the pipes open after it ended. When that happens
+    // The same absolute deadline covers reading what it printed: a process
+    // it started may hold the pipes open after it ended. When that happens
     // the group is stopped so the readers see EOF and finish.
-    let stdout = match collect(&reader, deadline, who) {
+    let stdout = match collect(&reader.result, deadline, who) {
         Ok(bytes) => bytes,
         Err(error) => {
             stop(&mut child);
             return Err(error);
         }
     };
-    let stderr = match collect(&said, deadline, who) {
+    let stderr = match collect(&said.result, deadline, who) {
         Ok(bytes) => bytes,
         Err(error) => {
             stop(&mut child);
             return Err(error);
         }
     };
+    if Instant::now() >= deadline {
+        stop(&mut child);
+        return Err(format!("{who} did not answer within {} s", waits.as_secs()));
+    }
     Ok(Output {
         status,
         stdout,
@@ -264,15 +352,19 @@ fn spawn_bounded(command: &mut Command, who: &str) -> Result<Child, String> {
         .map_err(|error| format!("could not start {who}: {error}"))
 }
 
-/// Spawn and wait with the ratified per-child values.
+/// Spawn and wait with the ratified per-child values. This ordinary limit
+/// starts after spawn; shared-deadline callers use `output_bounded_until` to
+/// include spawn in one absolute clock.
 pub(crate) fn output_bounded(command: &mut Command, who: &str) -> Result<Output, String> {
     let child = spawn_bounded(command, who)?;
     wait_bounded(child, who, CHILD_WAITS, OUTPUT_CAP)
 }
 
-/// Spawn and wait no later than an absolute deadline shared by related reads.
-/// The caller separately applies the ordinary per-child limit. The offline
-/// reporter shares this module but has no PR-status caller.
+/// Spawn, then wait against an absolute deadline shared by related reads.
+/// The deadline is checked before and immediately after spawn; a synchronous
+/// OS spawn itself cannot be preempted from userspace. The caller separately
+/// applies the ordinary per-child limit. The offline reporter shares this
+/// module but has no PR-status caller.
 #[allow(dead_code)]
 pub(crate) fn output_bounded_until(
     command: &mut Command,
@@ -282,13 +374,13 @@ pub(crate) fn output_bounded_until(
     if Instant::now() >= deadline {
         return Err(format!("{who} exceeded its deadline before starting"));
     }
-    let mut child = spawn_bounded(command, who)?;
     let waits = deadline.saturating_duration_since(Instant::now());
-    if waits.is_zero() {
+    let mut child = spawn_bounded(command, who)?;
+    if Instant::now() >= deadline {
         stop(&mut child);
         return Err(format!("{who} exceeded its deadline while starting"));
     }
-    wait_bounded(child, who, waits, OUTPUT_CAP)
+    wait_until(child, who, deadline, OUTPUT_CAP, waits)
 }
 
 #[cfg(test)]
@@ -351,6 +443,14 @@ mod tests {
 
         assert!(error.contains("before starting"), "{error}");
         assert!(!marker.exists(), "an expired deadline spawned a child");
+    }
+
+    #[test]
+    fn an_expired_collection_rejects_already_queued_output() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(vec![b'x'])).unwrap();
+        let error = collect(&receiver, Instant::now() - Duration::from_secs(1), "sh").unwrap_err();
+        assert!(error.contains("time limit"), "{error}");
     }
 
     /// LEON-PROC: a child that hangs is killed, reaped and said at the
@@ -454,9 +554,8 @@ mod tests {
 
     /// LEON-PROC review round 2 (look): the drain gives up at its own
     /// deadline while a writer still holds the pipe open — the escaped-
-    /// descendant case the group kill cannot reach. A blocking read
-    /// would hang here forever; the deadline check removed, the drain
-    /// loops on WouldBlock forever and this test fails.
+    /// descendant case the group kill cannot reach. A read without a
+    /// bounded readiness wait would hang here forever.
     #[cfg(unix)]
     #[test]
     fn a_drain_gives_up_at_its_deadline_while_a_writer_holds_the_pipe() {
@@ -470,12 +569,12 @@ mod tests {
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
-        set_nonblocking(stdout.as_raw_fd(), "sh").unwrap();
         let over = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + Duration::from_secs(1);
         let arriving = drain_capped(stdout, OUTPUT_CAP, over, "sh".to_string(), deadline);
         let started = Instant::now();
         let result = arriving
+            .result
             .recv_timeout(Duration::from_secs(3))
             .expect("the drain answers at its deadline");
         let error = result.unwrap_err();
@@ -489,35 +588,31 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// LEON-PROC review round 4 (blocking): a failed non-blocking setup
-    /// is said. Vectored with a bad descriptor.
     #[cfg(unix)]
     #[test]
-    fn a_failed_nonblocking_setup_is_said() {
-        let error = set_nonblocking(-1, "sh").unwrap_err();
-        assert!(error.contains("fcntl"), "{error}");
-        assert!(error.contains("said"), "{error}");
+    fn escaped_writer_helper() {
+        let Some(pidfile) = std::env::var_os("LEON_CHILD_WRITER_PIDFILE") else {
+            return;
+        };
+        let result = unsafe { libc::setsid() };
+        assert!(
+            result >= 0,
+            "setsid failed: {}",
+            std::io::Error::last_os_error()
+        );
+        std::fs::write(pidfile, std::process::id().to_string()).unwrap();
+        // Keep the inherited stdout/stderr pipes open without writing data.
+        std::thread::sleep(Duration::from_secs(5));
     }
 
-    /// LEON-PROC review rounds 4 and 5 (blocking, look): the composition
-    /// — a setup failure inside wait_bounded stops and reaps the
-    /// already-spawned child instead of returning through `?` and
-    /// leaving it running without a deadline. Closing a live pipe's fd
-    /// behind std's back cannot vector this (Rust's IO-safety runtime
-    /// aborts on an owned descriptor closed twice), so the failure is
-    /// injected through a test-only env hook and the test re-execs
-    /// itself with only this test running, the pattern
-    /// ui::live::git's env-isolated test uses, so the hook cannot
-    /// disturb parallel tests. The stop call removed, the sleep
-    /// survives and assert_reaped fails.
     #[cfg(unix)]
     #[test]
-    fn a_failed_setup_stops_and_reaps_the_spawned_child() {
-        const NAME: &str = "child::tests::a_failed_setup_stops_and_reaps_the_spawned_child";
-        if std::env::var_os("LEON_CHILD_TEST_FAIL_SETUP").is_none() {
+    fn an_over_cap_return_joins_drains_with_an_escaped_writer() {
+        const NAME: &str = "child::tests::an_over_cap_return_joins_drains_with_an_escaped_writer";
+        if std::env::var_os("LEON_CHILD_TEST_DRAIN_JOIN").is_none() {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .env("LEON_CHILD_TEST_FAIL_SETUP", "1")
-                .args(["--exact", NAME])
+                .env("LEON_CHILD_TEST_DRAIN_JOIN", "1")
+                .args(["--exact", NAME, "--test-threads=1"])
                 .output()
                 .unwrap();
             let report = String::from_utf8_lossy(&result.stdout);
@@ -528,10 +623,87 @@ mod tests {
             );
             return;
         }
-        let child = spawned(&["-c", "exec sleep 5"]);
-        let pid = child.id();
-        let error = wait_bounded(child, "sh", Duration::from_secs(10), OUTPUT_CAP).unwrap_err();
-        assert!(error.contains("injected setup failure"), "{error}");
-        assert_reaped(pid);
+
+        let pidfile = std::env::temp_dir().join(format!(
+            "leon-child-drain-join-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let script = r#""$LEON_TEST_EXE" --exact child::tests::escaped_writer_helper --test-threads=1 &
+while [ ! -s "$LEON_CHILD_WRITER_PIDFILE" ]; do sleep 0.05; done
+head -c 2000000 /dev/zero"#;
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script])
+            .env("LEON_TEST_EXE", std::env::current_exe().unwrap())
+            .env("LEON_CHILD_WRITER_PIDFILE", &pidfile);
+        command.process_group(0);
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let direct = child.id();
+        let started = Instant::now();
+        let error = wait_bounded(child, "sh", Duration::from_secs(10), 4096).unwrap_err();
+        assert!(error.contains("wrote more than 4096 bytes"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drain cleanup waited for the deadline in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), 0);
+        assert_reaped(direct);
+
+        let descendant: u32 = std::fs::read_to_string(&pidfile)
+            .expect("the escaped writer was not ready before the flood")
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe {
+            libc::kill(descendant as i32, libc::SIGKILL);
+        }
+        assert_dead(descendant);
+        let _ = std::fs::remove_file(pidfile);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_poll_is_said() {
+        let error = wait_readable(
+            i32::MAX,
+            Instant::now() + Duration::from_secs(1),
+            "sh",
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid descriptor"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_deadline_kills_a_child_before_its_delayed_marker() {
+        let marker = std::env::temp_dir().join(format!(
+            "leon-child-absolute-deadline-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("sleep 0.2; printf late > {}; sleep 5", marker.display()),
+        ]);
+        let started = Instant::now();
+        let error = output_bounded_until(&mut command, "sh", started + Duration::from_millis(100))
+            .unwrap_err();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the absolute deadline did not stop the child in {:?}",
+            started.elapsed()
+        );
+        assert!(!marker.exists(), "the child ran after its deadline");
+        let _ = std::fs::remove_file(marker);
     }
 }

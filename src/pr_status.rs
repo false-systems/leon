@@ -42,9 +42,12 @@
 //!
 //! Every subprocess rides the same bounded runner as every other external
 //! read (10 s / 1 MiB per stream, kill + reap + said — LEON-PROC,
-//! `src/child.rs` through `src/local.rs`). Related checkout reads also share
+//! `src/child.rs` through `src/local.rs`). Related checkout subprocesses share
 //! one absolute Express-refresh deadline: queued work does not start after it
-//! and late results say unknown. Projection-only: the read
+//! and late results say unknown. Local config reads accept only regular files,
+//! cap each at 1 MiB, and check that deadline before and after reading; this
+//! does not claim to interrupt a kernel-stalled regular-file read.
+//! Projection-only: the read
 //! writes nothing, fetches nothing, posts nothing. The lines are composed
 //! at the on-demand Express refresh (`src/ui/briefing.rs`) — NOT inside
 //! `Brief::read()`, which the offline Linux reporter also runs and which
@@ -53,15 +56,22 @@
 //! branch-status proof, which stays the proof source.
 
 use serde_json::Value;
+use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 
 use crate::local::{BoundedOutput, local};
 
 /// The `sykli-status-pr.v1` schema this consumer reads.
 const SYKLI_PR_SCHEMA: &str = "sykli-status-pr.v1";
 pub(crate) const SHARED_DEADLINE_REASON: &str = "PR status refresh exceeded its shared deadline";
+/// Local config files are bounded independently of subprocess output caps.
+const CONFIG_READ_CAP: usize = 1 << 20;
 
 /// The PR context of the branch checked out at one checkout. `None` (what
 /// [`read`] returns) is the silent absence: no GitHub remote, a detached
@@ -181,10 +191,12 @@ fn read_until(path: &Path, displayed: Displayed<'_>, deadline: Instant) -> Optio
     )
 }
 
-/// The cockpit's PR lines for one checkout, with no work started or verdict
-/// accepted after the refresh's shared deadline. Empty is silent absence —
-/// no GitHub remote, an observed detached HEAD, or no open PR. Composed only
-/// by the desktop Express refresh; the offline Linux reporter makes no read.
+/// The cockpit's PR lines for one checkout. Child subprocesses share the
+/// absolute deadline and late results are rejected. Local config reads are
+/// capped and check that deadline between chunks; a kernel-stalled filesystem
+/// syscall cannot be canceled from userspace. Empty is silent absence — no
+/// GitHub remote, an observed detached HEAD, or no open PR. Composed only by
+/// the desktop Express refresh; the offline Linux reporter makes no read.
 pub fn lines_until(path: &Path, displayed: Displayed<'_>, deadline: Instant) -> Vec<String> {
     compose(read_until(path, displayed, deadline))
 }
@@ -292,7 +304,7 @@ fn read_with_inner(
         Ok(dirs) => dirs,
         Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
     };
-    match github_remote(&git_dir, &common_dir, &branch) {
+    match github_remote_until(&git_dir, &common_dir, &branch, deadline) {
         // No GitHub remote in the clone's config: no PR can exist here —
         // silent absence, and no network read where none can answer.
         GitHubRemote::None => None,
@@ -435,7 +447,81 @@ enum GitHubRemote {
     Unknown(String),
 }
 
+/// Read one config without allowing a FIFO or an unbounded file to hold the
+/// refresh. O_NONBLOCK makes opening a Unix FIFO return immediately; the
+/// metadata check then rejects it before any read. Regular files are capped
+/// both from metadata and from the bytes actually returned (for procfs-like
+/// files whose metadata length is zero). As with any synchronous filesystem
+/// read, a kernel-stalled regular file cannot be interrupted from userspace.
+fn read_config_until(path: &Path, deadline: Option<Instant>) -> std::io::Result<String> {
+    let expired = || std::io::Error::new(std::io::ErrorKind::TimedOut, SHARED_DEADLINE_REASON);
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config exceeds the 1 MiB read cap",
+        )
+    };
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let mut file = options.open(path)?;
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    let metadata = file.metadata()?;
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config is not a regular file",
+        ));
+    }
+    if metadata.len() > CONFIG_READ_CAP as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if deadline_expired(deadline) {
+            return Err(expired());
+        }
+        let want = (CONFIG_READ_CAP + 1 - bytes.len()).min(chunk.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(read) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if bytes.len() > CONFIG_READ_CAP {
+                    return Err(too_large());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
 fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemote {
+    github_remote_until(git_dir, common_dir, branch, None)
+}
+
+fn github_remote_until(
+    git_dir: &Path,
+    common_dir: &Path,
+    branch: &str,
+    deadline: Option<Instant>,
+) -> GitHubRemote {
     let mut remotes: Vec<(String, String)> = Vec::new();
     let mut branch_remotes: Vec<(String, String)> = Vec::new();
     let mut unreadable: Option<String> = None;
@@ -452,7 +538,7 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
     }
     for dir in dirs {
         let path = dir.join("config");
-        match std::fs::read_to_string(&path) {
+        match read_config_until(&path, deadline) {
             Ok(text) => match config_scope(&text) {
                 Ok(parsed) => {
                     worktree_config |= parsed.worktree_config;
@@ -466,6 +552,11 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
                     }
                 }
             },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut && deadline_expired(deadline) =>
+            {
+                return GitHubRemote::Unknown(SHARED_DEADLINE_REASON.to_string());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if unreadable.is_none() {
@@ -476,7 +567,7 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
     }
     if worktree_config {
         let path = git_dir.join("config.worktree");
-        match std::fs::read_to_string(&path) {
+        match read_config_until(&path, deadline) {
             Ok(text) => match config_scope(&text) {
                 Ok(parsed) => {
                     has_include |= parsed.has_include;
@@ -489,6 +580,11 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
                     }
                 }
             },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut && deadline_expired(deadline) =>
+            {
+                return GitHubRemote::Unknown(SHARED_DEADLINE_REASON.to_string());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if unreadable.is_none() {
@@ -1901,6 +1997,87 @@ mod tests {
             fs::write(git_dir.join("config.worktree"), text).unwrap();
         }
         (git_dir, common_dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_config_is_rejected_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = temp_dir("config-fifo");
+        let (git, common) = config_dirs(&dir, "", None);
+        let path = common.join("config");
+        fs::remove_file(&path).unwrap();
+        let native = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_git = git.clone();
+        let reader_common = common.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(github_remote_until(
+                &reader_git,
+                &reader_common,
+                "work",
+                Some(Instant::now() + Duration::from_secs(5)),
+            ));
+        });
+
+        let found = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a FIFO config read waited for a writer");
+        match found {
+            GitHubRemote::Unknown(why) => assert!(why.contains("regular file"), "{why}"),
+            other => panic!("expected an unreadable config, got {other:?}"),
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_fifo_config_is_rejected_before_reading() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::FromRawFd as _;
+
+        let dir = temp_dir("config-held-fifo");
+        let path = dir.join("config");
+        let native = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+        let fd = unsafe { libc::open(native.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        assert!(fd >= 0, "could not hold the FIFO open");
+        let _holder = unsafe { fs::File::from_raw_fd(fd) };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_config_until(
+                &reader_path,
+                Some(Instant::now() + Duration::from_secs(5)),
+            ));
+        });
+
+        let error = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a held FIFO config read blocked")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("regular file"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_over_the_read_cap_is_unknown() {
+        let dir = temp_dir("config-cap");
+        let path = dir.join("config");
+        fs::write(&path, vec![b'#'; CONFIG_READ_CAP + 1]).unwrap();
+        let error = read_config_until(&path, None).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("1 MiB"), "{error}");
+        let exact = dir.join("exact");
+        fs::write(&exact, vec![b'#'; CONFIG_READ_CAP]).unwrap();
+        assert_eq!(
+            read_config_until(&exact, None).unwrap().len(),
+            CONFIG_READ_CAP
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

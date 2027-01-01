@@ -1251,7 +1251,12 @@ pub fn open(
                                     .map_err(|error| error.to_string());
                                 let mut session_changed = false;
                                 let mut activity_changed = false;
-                                match (last_process.as_ref(), &sampled) {
+                                let current_sample =
+                                    sampled.as_ref().map(|current| &current.sample);
+                                match (
+                                    last_process.as_ref().map(|last| last.as_ref()),
+                                    current_sample,
+                                ) {
                                     (Some(Ok(last)), Ok(current)) => {
                                         session_changed = !last.sessions_match(current);
                                         activity_changed = !last.activity_match(current);
@@ -1281,12 +1286,9 @@ pub fn open(
                                     }
                                 }
                                 if let Ok(current) = &sampled {
-                                    let applied = current.clone();
+                                    let applied = current.sample.clone();
                                     let observed_at = Instant::now();
-                                    let observed_unix = chrono::DateTime::<chrono::Utc>::from(
-                                        std::time::SystemTime::now(),
-                                    )
-                                    .timestamp();
+                                    let observed_unix = current.observed_at;
                                     let paint = activity_changed
                                         || last_activity_paint.is_none_or(|at| {
                                             observed_at.saturating_duration_since(at)
@@ -1316,19 +1318,22 @@ pub fn open(
                                         last_activity_paint = Some(observed_at);
                                     }
                                 }
-                                last_process = Some(sampled);
+                                last_process = Some(match sampled {
+                                    Ok(current) => Ok(current.sample),
+                                    Err(error) => Err(error),
+                                });
                                 last_process_at = Some(Instant::now());
                             }
                             if debounce.due(Instant::now()) {
                                 let read_paths = paths.clone();
                                 let read_workspace = workspace.clone();
-                                let mut board = cx
+                                let mut read = cx
                                     .background_executor()
                                     .spawn(async move {
                                         live::Board::read(&read_paths, read_workspace.as_deref())
                                     })
                                     .await;
-                                board_active = board.has_rows();
+                                board_active = read.board.has_rows();
                                 if !board_active {
                                     // No sampler will run to advance an old activity
                                     // history while the board is empty. Start fresh
@@ -1341,17 +1346,11 @@ pub fn open(
                                     &board_sources,
                                     workspace.as_deref(),
                                 ));
-                                board.extend_gaps(watch.warnings().iter().cloned());
+                                read.board.extend_gaps(watch.warnings().iter().cloned());
                                 if weak
-                                    .update(cx, |v: &mut Leon, cx| {
-                                        board.observe(
-                                            v.board.as_ref(),
-                                            chrono::DateTime::<chrono::Utc>::from(
-                                                std::time::SystemTime::now(),
-                                            )
-                                            .timestamp(),
-                                        );
-                                        v.board = Some(board);
+                                    .update(cx, move |v: &mut Leon, cx| {
+                                        let previous = v.board.take();
+                                        v.board = Some(read.install(previous.as_ref()));
                                         if v.tab == Tab::Live {
                                             cx.notify();
                                         }

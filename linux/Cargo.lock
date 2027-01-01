@@ -28,8 +28,15 @@ name = "leon-report"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde_json",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "memchr"

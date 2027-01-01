@@ -59,11 +59,24 @@ fn entry(targets: &mut Vec<WatchTarget>, path: PathBuf) {
     }
 }
 
-fn desired(targets: Vec<WatchTarget>) -> BTreeMap<PathBuf, RecursiveMode> {
+/// Resolve the exact paths passed to notify before changing any watch. The
+/// same canonical spelling can then be used for watch and unwatch on every
+/// backend, and aliases of one target collapse to one registration.
+fn desired(
+    targets: Vec<WatchTarget>,
+    warnings: &mut Vec<String>,
+) -> Option<BTreeMap<PathBuf, RecursiveMode>> {
     let mut desired = BTreeMap::new();
     for WatchTarget { path, recursive } in targets {
+        let canonical = match fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                warnings.push(format!("Cannot resolve {}: {error}", path.display()));
+                return None;
+            }
+        };
         desired
-            .entry(path)
+            .entry(canonical)
             .and_modify(|current| {
                 if recursive == RecursiveMode::Recursive {
                     *current = recursive;
@@ -71,7 +84,7 @@ fn desired(targets: Vec<WatchTarget>) -> BTreeMap<PathBuf, RecursiveMode> {
             })
             .or_insert(recursive);
     }
-    desired
+    Some(desired)
 }
 
 fn should_notify(event: &notify::Event) -> bool {
@@ -141,13 +154,35 @@ fn reconcile_watches<W: WatchOperations>(
     active: &mut BTreeMap<PathBuf, ActiveWatch>,
     warnings: &mut Vec<String>,
 ) {
-    let desired = desired(targets);
-    let removed: Vec<_> = active
-        .keys()
-        .filter(|path| !desired.contains_key(*path))
-        .cloned()
+    let Some(desired) = desired(targets, warnings) else {
+        // Resolution failed before any mutation. Keep the old registrations
+        // and bookkeeping so the next bounded reconcile can retry safely.
+        return;
+    };
+    let mut wanted = BTreeMap::new();
+    for (path, recursive) in desired {
+        let Some(identity) = file_identity(&path) else {
+            warnings.push(format!("Cannot identify {}", path.display()));
+            return;
+        };
+        wanted.insert(
+            path,
+            ActiveWatch {
+                recursive,
+                identity: Some(identity),
+            },
+        );
+    }
+    // Removed paths and changed identity/recursion are both stale. Since the
+    // keys are the canonical paths passed to notify, unwatch removes the old
+    // target even after a logical symlink has been retargeted.
+    let stale: Vec<PathBuf> = active
+        .iter()
+        .filter(|(path, current)| wanted.get(*path).copied() != Some(**current))
+        .map(|(path, _)| PathBuf::clone(path))
         .collect();
-    for path in removed {
+    let mut cleanup_failed = false;
+    for path in stale {
         match watcher.unwatch(&path) {
             Ok(()) => {
                 active.remove(&path);
@@ -157,30 +192,24 @@ fn reconcile_watches<W: WatchOperations>(
                 // bookkeeping cannot suppress a later rewatch of the path.
                 active.remove(&path);
             }
-            Err(error) => warnings.push(format!("Cannot unwatch {}: {error}", path.display())),
+            Err(error) => {
+                warnings.push(format!("Cannot unwatch {}: {error}", path.display()));
+                cleanup_failed = true;
+            }
         }
     }
-    for (path, recursive) in &desired {
-        // Atomic replacement can remove the kernel watch even though the
-        // path and recursion mode are unchanged. Follow symlinks and track
-        // the watched object's identity so reconciliation reinstalls it.
-        let identity = file_identity(path);
-        if identity.is_some()
-            && active.get(path).is_some_and(|current| {
-                current.recursive == *recursive && current.identity == identity
-            })
-        {
+    if cleanup_failed {
+        // Never add an old+new pair while removal is uncertain. Unrelated
+        // additions wait for the next bounded reconcile as well.
+        return;
+    }
+    for (path, next) in &wanted {
+        if active.get(path) == Some(next) {
             continue;
         }
-        match watcher.watch(path, *recursive) {
+        match watcher.watch(path, next.recursive) {
             Ok(()) => {
-                active.insert(
-                    path.clone(),
-                    ActiveWatch {
-                        recursive: *recursive,
-                        identity,
-                    },
-                );
+                active.insert(PathBuf::clone(path), *next);
             }
             Err(error) => warnings.push(format!("Cannot watch {}: {error}", path.display())),
         }
@@ -412,27 +441,41 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    #[derive(Debug, PartialEq)]
+    enum FakeOperation {
+        Watch(PathBuf, RecursiveMode),
+        Unwatch(PathBuf),
+    }
+
     #[derive(Default)]
     struct FakeWatcher {
+        watch_result: Option<notify::Result<()>>,
         unwatch_result: Option<notify::Result<()>>,
+        operations: Vec<FakeOperation>,
         unwatched: Vec<PathBuf>,
         watched: Vec<(PathBuf, RecursiveMode)>,
     }
 
     impl WatchOperations for FakeWatcher {
         fn watch(&mut self, path: &Path, recursive: RecursiveMode) -> notify::Result<()> {
+            self.operations
+                .push(FakeOperation::Watch(path.to_path_buf(), recursive));
             self.watched.push((path.to_path_buf(), recursive));
-            Ok(())
+            self.watch_result.take().unwrap_or(Ok(()))
         }
 
         fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.operations
+                .push(FakeOperation::Unwatch(path.to_path_buf()));
             self.unwatched.push(path.to_path_buf());
             self.unwatch_result.take().unwrap_or(Ok(()))
         }
     }
 
     fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
+        // Canonicalize the parent even before the leaf exists: macOS commonly
+        // maps /var to /private/var, and active watch keys are canonical.
+        std::env::temp_dir().canonicalize().unwrap().join(format!(
             "leon-refresh-{name}-{}-{}",
             std::process::id(),
             std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
@@ -728,6 +771,8 @@ mod tests {
         let second = root.join("second");
         fs::write(&first, "first\n").unwrap();
         fs::write(&second, "second\n").unwrap();
+        let first_canonical = first.canonicalize().unwrap();
+        let second_canonical = second.canonicalize().unwrap();
         let link = root.join("link");
         symlink(&first, &link).unwrap();
         let mut targets = Vec::new();
@@ -738,15 +783,37 @@ mod tests {
         let mut active = BTreeMap::new();
         let mut warnings = Vec::new();
         reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
-        assert_eq!(watcher.watched.len(), 1);
-        assert_eq!(active[&link].identity, file_identity(&first));
+        assert_eq!(
+            watcher.operations,
+            [FakeOperation::Watch(
+                first_canonical.clone(),
+                RecursiveMode::NonRecursive
+            )]
+        );
+        assert_eq!(active[&first_canonical].identity, file_identity(&first));
 
         let next = root.join("link.new");
         symlink(&second, &next).unwrap();
         fs::rename(&next, &link).unwrap();
         reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
-        assert_eq!(watcher.watched.len(), 2);
-        assert_eq!(active[&link].identity, file_identity(&second));
+        assert_eq!(
+            watcher.operations,
+            [
+                FakeOperation::Watch(first_canonical.clone(), RecursiveMode::NonRecursive),
+                FakeOperation::Unwatch(first_canonical.clone()),
+                FakeOperation::Watch(second_canonical.clone(), RecursiveMode::NonRecursive),
+            ]
+        );
+        assert!(!active.contains_key(&first_canonical));
+        assert_eq!(active[&second_canonical].identity, file_identity(&second));
+
+        let settled = watcher.operations.len();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert_eq!(
+            watcher.operations.len(),
+            settled,
+            "unchanged target rewatched"
+        );
 
         symlink(root.join("missing"), &next).unwrap();
         fs::rename(&next, &link).unwrap();
@@ -754,17 +821,223 @@ mod tests {
         file(&mut dangling_targets, link.clone());
         assert!(dangling_targets.is_empty());
         reconcile_watches(&mut watcher, dangling_targets, &mut active, &mut warnings);
-        assert!(!active.contains_key(&link));
-        assert_eq!(watcher.unwatched, vec![link.clone()]);
+        assert!(active.is_empty());
+        assert_eq!(
+            watcher.operations.last(),
+            Some(&FakeOperation::Unwatch(second_canonical.clone()))
+        );
 
         symlink(&first, &next).unwrap();
         fs::rename(&next, &link).unwrap();
         let mut recovered_targets = Vec::new();
         file(&mut recovered_targets, link.clone());
         reconcile_watches(&mut watcher, recovered_targets, &mut active, &mut warnings);
-        assert_eq!(watcher.watched.len(), 3);
-        assert_eq!(active[&link].identity, file_identity(&first));
+        assert_eq!(
+            watcher.operations.last(),
+            Some(&FakeOperation::Watch(
+                first_canonical.clone(),
+                RecursiveMode::NonRecursive
+            ))
+        );
+        assert_eq!(active[&first_canonical].identity, file_identity(&first));
         assert!(warnings.is_empty(), "{warnings:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_unwatch_failure_defers_and_retries() {
+        let root = temp("retarget-unwatch-failure");
+        fs::create_dir(&root).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::write(&first, "first\n").unwrap();
+        fs::write(&second, "second\n").unwrap();
+        let first_canonical = first.canonicalize().unwrap();
+        let second_canonical = second.canonicalize().unwrap();
+        let link = root.join("link");
+        symlink(&first, &link).unwrap();
+        let targets = vec![target(&link, RecursiveMode::NonRecursive)];
+        let mut watcher = FakeWatcher::default();
+        let mut active = BTreeMap::new();
+        let mut warnings = Vec::new();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+
+        let next = root.join("link.new");
+        symlink(&second, &next).unwrap();
+        fs::rename(&next, &link).unwrap();
+        watcher.unwatch_result = Some(Err(notify::Error::new(notify::ErrorKind::Generic(
+            "injected unwatch failure".into(),
+        ))));
+        let before = watcher.operations.len();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert_eq!(watcher.operations.len(), before + 1);
+        assert_eq!(
+            watcher.operations.last(),
+            Some(&FakeOperation::Unwatch(first_canonical.clone()))
+        );
+        assert!(active.contains_key(&first_canonical));
+        assert!(!active.contains_key(&second_canonical));
+        assert_eq!(warnings.len(), 1);
+
+        warnings.clear();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert_eq!(
+            &watcher.operations[watcher.operations.len() - 2..],
+            [
+                FakeOperation::Unwatch(first_canonical.clone()),
+                FakeOperation::Watch(second_canonical.clone(), RecursiveMode::NonRecursive),
+            ]
+        );
+        assert!(!active.contains_key(&first_canonical));
+        assert!(active.contains_key(&second_canonical));
+        let settled = watcher.operations.len();
+        reconcile_watches(&mut watcher, targets, &mut active, &mut warnings);
+        assert_eq!(watcher.operations.len(), settled);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_watch_failure_retries_only_the_missing_target() {
+        let root = temp("retarget-watch-failure");
+        fs::create_dir(&root).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::write(&first, "first\n").unwrap();
+        fs::write(&second, "second\n").unwrap();
+        let first_canonical = first.canonicalize().unwrap();
+        let second_canonical = second.canonicalize().unwrap();
+        let link = root.join("link");
+        symlink(&first, &link).unwrap();
+        let targets = vec![target(&link, RecursiveMode::NonRecursive)];
+        let mut watcher = FakeWatcher::default();
+        let mut active = BTreeMap::new();
+        let mut warnings = Vec::new();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+
+        let next = root.join("link.new");
+        symlink(&second, &next).unwrap();
+        fs::rename(&next, &link).unwrap();
+        watcher.watch_result = Some(Err(notify::Error::new(notify::ErrorKind::Generic(
+            "injected watch failure".into(),
+        ))));
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert!(active.is_empty());
+        assert_eq!(
+            watcher.operations.last(),
+            Some(&FakeOperation::Watch(
+                second_canonical.clone(),
+                RecursiveMode::NonRecursive
+            ))
+        );
+        assert!(
+            !watcher
+                .operations
+                .contains(&FakeOperation::Unwatch(second_canonical.clone()))
+        );
+
+        warnings.clear();
+        let before = watcher.operations.len();
+        reconcile_watches(&mut watcher, targets.clone(), &mut active, &mut warnings);
+        assert_eq!(watcher.operations.len(), before + 1);
+        assert_eq!(
+            watcher.operations.last(),
+            Some(&FakeOperation::Watch(
+                second_canonical.clone(),
+                RecursiveMode::NonRecursive
+            ))
+        );
+        assert!(active.contains_key(&second_canonical));
+        assert!(!active.contains_key(&first_canonical));
+        let settled = watcher.operations.len();
+        reconcile_watches(&mut watcher, targets, &mut active, &mut warnings);
+        assert_eq!(watcher.operations.len(), settled);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_aliases_share_one_watch() {
+        let root = temp("canonical-aliases");
+        fs::create_dir(&root).unwrap();
+        let actual = root.join("actual");
+        fs::create_dir(&actual).unwrap();
+        let canonical = actual.canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        symlink(&actual, &first).unwrap();
+        symlink(&actual, &second).unwrap();
+        let mut watcher = FakeWatcher::default();
+        let mut active = BTreeMap::new();
+        let mut warnings = Vec::new();
+        reconcile_watches(
+            &mut watcher,
+            vec![
+                target(&first, RecursiveMode::NonRecursive),
+                target(&second, RecursiveMode::Recursive),
+            ],
+            &mut active,
+            &mut warnings,
+        );
+        assert_eq!(
+            watcher.operations,
+            [FakeOperation::Watch(
+                canonical.clone(),
+                RecursiveMode::Recursive
+            )]
+        );
+        assert_eq!(active.len(), 1);
+
+        let settled = watcher.operations.len();
+        reconcile_watches(
+            &mut watcher,
+            vec![target(&second, RecursiveMode::Recursive)],
+            &mut active,
+            &mut warnings,
+        );
+        assert_eq!(watcher.operations.len(), settled);
+        reconcile_watches(&mut watcher, vec![], &mut active, &mut warnings);
+        assert_eq!(
+            watcher.operations.last(),
+            Some(&FakeOperation::Unwatch(canonical))
+        );
+        assert!(active.is_empty());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_target_preserves_active_watches() {
+        let root = temp("unresolvable-target");
+        fs::create_dir(&root).unwrap();
+        let actual = root.join("actual");
+        fs::write(&actual, "contents\n").unwrap();
+        let canonical = actual.canonicalize().unwrap();
+        let mut watcher = FakeWatcher::default();
+        let mut active = BTreeMap::new();
+        let mut warnings = Vec::new();
+        reconcile_watches(
+            &mut watcher,
+            vec![target(&actual, RecursiveMode::NonRecursive)],
+            &mut active,
+            &mut warnings,
+        );
+        let settled = watcher.operations.len();
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        reconcile_watches(
+            &mut watcher,
+            vec![target(&dangling, RecursiveMode::NonRecursive)],
+            &mut active,
+            &mut warnings,
+        );
+        assert_eq!(watcher.operations.len(), settled);
+        assert!(active.contains_key(&canonical));
+        assert_eq!(warnings.len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
