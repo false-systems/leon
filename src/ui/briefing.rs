@@ -1,5 +1,8 @@
 use super::*;
 use crate::brief::{Brief, Repo};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Station {
@@ -168,6 +171,84 @@ fn section(name: &str) -> Div {
         .flex_none()
 }
 
+// Each checkout reader can spawn several bounded children. Keep the process
+// count bounded instead of creating one thread per repository.
+const PR_READ_CONCURRENCY: usize = 4;
+
+fn read_pr_lines(paths: &[(String, PathBuf)], data: &Brief) -> Vec<Vec<String>> {
+    read_pr_lines_until(paths, data, Instant::now() + crate::child::CHILD_WAITS)
+}
+
+fn read_pr_lines_until(
+    paths: &[(String, PathBuf)],
+    data: &Brief,
+    deadline: Instant,
+) -> Vec<Vec<String>> {
+    let jobs: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, (_, path))| {
+            // The row displays what Brief::read captured: the confirmed
+            // branch, or — where the report could not confirm one — the
+            // displayed tip's OID. The reader rechecks that identity so a
+            // checkout that moved says unknown rather than answering for
+            // another row.
+            let repo = data.repos.get(i);
+            let branch = repo.map(|r| r.branch.as_str()).filter(|b| !b.is_empty());
+            let head = if branch.is_none() {
+                repo.and_then(|r| r.changes.first()).map(|c| c.id.as_str())
+            } else {
+                None
+            };
+            (path.as_path(), crate::pr_status::Displayed { branch, head })
+        })
+        .collect();
+    read_pr_lines_with(&jobs, PR_READ_CONCURRENCY, move |path, displayed| {
+        crate::pr_status::lines_until(path, displayed, deadline)
+    })
+}
+
+/// Run independent checkout reads with bounded concurrency and restore their
+/// declaration order. The production reader supplies one shared absolute
+/// deadline and retains each child's own earlier limit.
+fn read_pr_lines_with<'a>(
+    jobs: &[(&Path, crate::pr_status::Displayed<'a>)],
+    workers: usize,
+    read: impl Fn(&Path, crate::pr_status::Displayed<'a>) -> Vec<String> + Sync,
+) -> Vec<Vec<String>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let next = AtomicUsize::new(0);
+    let workers = workers.max(1).min(jobs.len()).min(PR_READ_CONCURRENCY);
+    let mut done: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((path, displayed)) = jobs.get(i) else {
+                            return done;
+                        };
+                        done.push((i, read(path, *displayed)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, lines)| lines).collect()
+}
+
 impl Leon {
     fn choose_linux(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -213,41 +294,12 @@ impl Leon {
                         .background_executor()
                         .spawn(async move {
                             let data = Brief::read(&paths);
-                            // WP-13 (leon#11): the cockpit composes the
-                            // open-PR status of each checked-out branch
-                            // here, at the refresh — not in Brief::read,
-                            // which the offline Linux reporter also runs
-                            // and which must make no network read. One
-                            // bounded `gh` read detects the PR, one bounded
-                            // `sykli status --pr` read composes its
-                            // standing; a failed read says unknown in the
-                            // lines, never a verdict.
-                            let pr_lines: Vec<Vec<String>> = paths
-                                .iter()
-                                .enumerate()
-                                .map(|(i, (_, path))| {
-                                    // The row displays what Brief::read
-                                    // captured: the confirmed branch, or
-                                    // — where the report could not confirm
-                                    // one — the displayed tip's OID. Where
-                                    // the checkout moved during the
-                                    // refresh, the lines say unknown
-                                    // rather than answer for another
-                                    // branch or tip.
-                                    let repo = data.repos.get(i);
-                                    let branch =
-                                        repo.map(|r| r.branch.as_str()).filter(|b| !b.is_empty());
-                                    let head = if branch.is_none() {
-                                        repo.and_then(|r| r.changes.first()).map(|c| c.id.as_str())
-                                    } else {
-                                        None
-                                    };
-                                    crate::pr_status::lines(
-                                        path,
-                                        crate::pr_status::Displayed { branch, head },
-                                    )
-                                })
-                                .collect();
+                            // WP-13 (leon#11): compose PR status only in the
+                            // desktop cockpit, never in Brief::read or the
+                            // offline Linux reporter. Checkout readers overlap
+                            // with a hard concurrency cap; a failed read says
+                            // unknown, never a verdict.
+                            let pr_lines = read_pr_lines(&paths, &data);
                             debug_assert_eq!(pr_lines.len(), data.repos.len());
                             (data, pr_lines)
                         })
@@ -572,6 +624,8 @@ impl Leon {
 #[cfg(test)]
 mod tests {
     use super::Tab;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn returning_to_express_keeps_the_linux_snapshot() {
@@ -604,6 +658,116 @@ mod tests {
         assert_eq!(state.laptop.as_ref().unwrap().host, "old");
         state.refresh();
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn an_expired_shared_refresh_marks_every_checkout_unknown() {
+        let paths: Vec<_> = (0..8)
+            .map(|i| {
+                (
+                    format!("repo-{i}"),
+                    std::path::PathBuf::from(format!("/missing/{i}")),
+                )
+            })
+            .collect();
+        let data = super::Brief {
+            repos: paths
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| crate::brief::Repo {
+                    name: name.clone(),
+                    branch: format!("branch-{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let lines =
+            super::read_pr_lines_until(&paths, &data, Instant::now() - Duration::from_secs(1));
+
+        let expected = vec![format!(
+            "PR state: unknown ({})",
+            crate::pr_status::SHARED_DEADLINE_REASON
+        )];
+        assert_eq!(lines.len(), paths.len());
+        assert!(lines.iter().all(|lines| lines == &expected), "{lines:?}");
+    }
+
+    #[test]
+    fn pr_readers_are_capped_overlapped_and_ordered() {
+        #[derive(Default)]
+        struct Gate {
+            started: usize,
+            active: usize,
+            max_active: usize,
+            release: bool,
+        }
+
+        let paths: Vec<_> = (0..8)
+            .map(|i| std::path::PathBuf::from(format!("/checkout/{i}")))
+            .collect();
+        let branches: Vec<_> = (0..8).map(|i| format!("branch-{i}")).collect();
+        let jobs: Vec<_> = paths
+            .iter()
+            .zip(&branches)
+            .map(|(path, branch)| {
+                (
+                    path.as_path(),
+                    crate::pr_status::Displayed {
+                        branch: Some(branch.as_str()),
+                        head: None,
+                    },
+                )
+            })
+            .collect();
+        assert!(super::read_pr_lines_with(&jobs[..0], usize::MAX, |_, _| Vec::new()).is_empty());
+
+        let gate = Arc::new((Mutex::new(Gate::default()), Condvar::new()));
+        let reader = {
+            let gate = Arc::clone(&gate);
+            move |path: &std::path::Path, displayed: crate::pr_status::Displayed| {
+                let (lock, changed) = &*gate;
+                let mut state = lock.lock().unwrap();
+                state.started += 1;
+                state.active += 1;
+                state.max_active = state.max_active.max(state.active);
+                if state.started == super::PR_READ_CONCURRENCY {
+                    state.release = true;
+                    changed.notify_all();
+                }
+                while !state.release {
+                    let (next, wait) = changed.wait_timeout(state, Duration::from_secs(2)).unwrap();
+                    state = next;
+                    if wait.timed_out() && !state.release {
+                        panic!("checkout readers did not overlap");
+                    }
+                }
+                drop(state);
+
+                let index: usize = displayed.branch.unwrap()[7..].parse().unwrap();
+                let delay = if index < 4 { 40 - index as u64 * 10 } else { 5 };
+                std::thread::sleep(Duration::from_millis(delay));
+                let lines = vec![format!("{}:{}", path.display(), displayed.branch.unwrap())];
+                lock.lock().unwrap().active -= 1;
+                lines
+            }
+        };
+
+        let lines = super::read_pr_lines_with(&jobs, usize::MAX, reader);
+
+        let (lock, _) = &*gate;
+        let state = lock.lock().unwrap();
+        assert_eq!(state.started, paths.len());
+        assert_eq!(state.max_active, super::PR_READ_CONCURRENCY);
+        assert_eq!(state.active, 0);
+        drop(state);
+        let expected: Vec<Vec<String>> = paths
+            .iter()
+            .zip(&branches)
+            .map(|(path, branch)| vec![format!("{}:{branch}", path.display())])
+            .collect();
+        assert_eq!(lines, expected);
     }
 
     #[test]

@@ -252,18 +252,43 @@ pub(crate) fn wait_bounded(
 }
 
 /// Spawn `command` with no stdin, in a process group of its own so the
-/// group can be killed whole on give-up, and wait bounded with the
-/// ratified values.
-pub(crate) fn output_bounded(command: &mut Command, who: &str) -> Result<Output, String> {
+/// group can be killed whole on give-up.
+fn spawn_bounded(command: &mut Command, who: &str) -> Result<Child, String> {
     #[cfg(unix)]
     command.process_group(0);
-    let child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("could not start {who}: {error}"))?;
+        .map_err(|error| format!("could not start {who}: {error}"))
+}
+
+/// Spawn and wait with the ratified per-child values.
+pub(crate) fn output_bounded(command: &mut Command, who: &str) -> Result<Output, String> {
+    let child = spawn_bounded(command, who)?;
     wait_bounded(child, who, CHILD_WAITS, OUTPUT_CAP)
+}
+
+/// Spawn and wait no later than an absolute deadline shared by related reads.
+/// The caller separately applies the ordinary per-child limit. The offline
+/// reporter shares this module but has no PR-status caller.
+#[allow(dead_code)]
+pub(crate) fn output_bounded_until(
+    command: &mut Command,
+    who: &str,
+    deadline: Instant,
+) -> Result<Output, String> {
+    if Instant::now() >= deadline {
+        return Err(format!("{who} exceeded its deadline before starting"));
+    }
+    let mut child = spawn_bounded(command, who)?;
+    let waits = deadline.saturating_duration_since(Instant::now());
+    if waits.is_zero() {
+        stop(&mut child);
+        return Err(format!("{who} exceeded its deadline while starting"));
+    }
+    wait_bounded(child, who, waits, OUTPUT_CAP)
 }
 
 #[cfg(test)]
@@ -308,6 +333,24 @@ mod tests {
             stat.is_empty() || stat.starts_with('Z'),
             "pid {pid} still alive: {stat:?}"
         );
+    }
+
+    #[test]
+    fn an_expired_absolute_deadline_never_spawns_a_child() {
+        let marker = std::env::temp_dir().join(format!(
+            "leon-child-expired-deadline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("printf started > {}", marker.display())]);
+
+        let error =
+            output_bounded_until(&mut command, "sh", Instant::now() - Duration::from_secs(1))
+                .unwrap_err();
+
+        assert!(error.contains("before starting"), "{error}");
+        assert!(!marker.exists(), "an expired deadline spawned a child");
     }
 
     /// LEON-PROC: a child that hangs is killed, reaped and said at the

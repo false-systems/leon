@@ -4,11 +4,15 @@
 
 A native Linux and macOS window onto work recorded by Toimija, Sykli, Vessa and Ohjaa.
 Leon reads local events, not conversations. No server or background service.
-One bounded exception: the Express refresh asks `gh` once for the checked-out
+One bounded exception: the Express refresh asks `gh` once for each checked-out
 branch's open pull request and `sykli status --pr` once for its standing, only
-where the checkout's own Git config names a GitHub remote — read-only, 10 s
-bounded, nothing written, and said as unknown where a read fails. The Linux
-report command makes no network read. An event is not a proof or a permission.
+where that checkout's own Git config names a GitHub remote. At most four
+checkout readers run concurrently, with results kept in checkout order. One
+shared 10 s deadline covers the PR-status pass: queued work does not start after
+it and late results say unknown. Every child is also individually read-only and
+10 s / 1 MiB bounded, writes nothing, and says unknown where a read fails. The
+Linux report command makes no network read. An event is not a proof or a
+permission.
 
 ## Open
 

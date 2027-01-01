@@ -978,9 +978,9 @@ mod tests {
     }
 
     #[test]
-    fn leon_pr_status_sykli_is_not_agent_activity() {
+    fn leon_pr_status_sykli_readers_are_not_agent_activity() {
         let sample = super::ProcessSample::parse(
-            "10 1 toimija\n11 10 codex\n12 11 cargo\n20 10 leon\n21 20 sykli\n",
+            "10 1 toimija\n11 10 codex\n12 11 cargo\n20 10 leon\n21 20 sykli\n22 20 sykli\n",
         );
         assert_eq!(sample.activity.get(&10), Some(&tool("cargo")));
     }

@@ -42,7 +42,9 @@
 //!
 //! Every subprocess rides the same bounded runner as every other external
 //! read (10 s / 1 MiB per stream, kill + reap + said — LEON-PROC,
-//! `src/child.rs` through `src/local.rs`). Projection-only: the read
+//! `src/child.rs` through `src/local.rs`). Related checkout reads also share
+//! one absolute Express-refresh deadline: queued work does not start after it
+//! and late results say unknown. Projection-only: the read
 //! writes nothing, fetches nothing, posts nothing. The lines are composed
 //! at the on-demand Express refresh (`src/ui/briefing.rs`) — NOT inside
 //! `Brief::read()`, which the offline Linux reporter also runs and which
@@ -53,11 +55,13 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use crate::local::{BoundedOutput, local};
 
 /// The `sykli-status-pr.v1` schema this consumer reads.
 const SYKLI_PR_SCHEMA: &str = "sykli-status-pr.v1";
+pub(crate) const SHARED_DEADLINE_REASON: &str = "PR status refresh exceeded its shared deadline";
 
 /// The PR context of the branch checked out at one checkout. `None` (what
 /// [`read`] returns) is the silent absence: no GitHub remote, a detached
@@ -166,23 +170,23 @@ pub struct Displayed<'a> {
 }
 
 /// The PR context of the branch checked out at `path`, or `None` where
-/// there is nothing to ask about. Every read is bounded.
-fn read(path: &Path, displayed: Displayed<'_>) -> Option<PrContext> {
-    read_with(
+/// there is nothing to ask about. Every read shares `deadline`.
+fn read_until(path: &Path, displayed: Displayed<'_>, deadline: Instant) -> Option<PrContext> {
+    read_with_until(
         path,
         &mut local("gh", path),
         &mut local("sykli", path),
         displayed,
+        Some(deadline),
     )
 }
 
-/// The cockpit's PR lines for the checkout at `path`: the headline first,
-/// then the detail lines. Empty is the silent absence — no GitHub remote,
-/// an observed detached HEAD, or no open PR. Composed only by the desktop
-/// cockpit's Express refresh; the offline Linux reporter never calls this
-/// and makes no network read.
-pub fn lines(path: &Path, displayed: Displayed<'_>) -> Vec<String> {
-    compose(read(path, displayed))
+/// The cockpit's PR lines for one checkout, with no work started or verdict
+/// accepted after the refresh's shared deadline. Empty is silent absence —
+/// no GitHub remote, an observed detached HEAD, or no open PR. Composed only
+/// by the desktop Express refresh; the offline Linux reporter makes no read.
+pub fn lines_until(path: &Path, displayed: Displayed<'_>, deadline: Instant) -> Vec<String> {
+    compose(read_until(path, displayed, deadline))
 }
 
 /// The display lines of one composed context (pure, pinned by tests).
@@ -195,16 +199,64 @@ fn compose(context: Option<PrContext>) -> Vec<String> {
     lines
 }
 
-/// As [`read`], with the `gh` and `sykli` commands built by the caller —
-/// so a test can put fake programs on the answer path and log the argv
-/// they were given.
+/// Run one child with the earlier of the shared deadline and its own limit.
+fn read_output(
+    cmd: &mut Command,
+    deadline: Option<Instant>,
+) -> Result<std::process::Output, String> {
+    match deadline {
+        Some(deadline) => {
+            let child_deadline = deadline.min(Instant::now() + crate::child::CHILD_WAITS);
+            cmd.output_bounded_until(child_deadline)
+        }
+        None => cmd.output_bounded(),
+    }
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Test entry point with the original independent per-child bounds.
+#[cfg(test)]
 fn read_with(
     path: &Path,
     gh: &mut Command,
     sykli: &mut Command,
     displayed: Displayed<'_>,
 ) -> Option<PrContext> {
-    let branch = match current_branch(path) {
+    read_with_until(path, gh, sykli, displayed, None)
+}
+
+/// Reject queued work before it starts and late results before they render.
+fn read_with_until(
+    path: &Path,
+    gh: &mut Command,
+    sykli: &mut Command,
+    displayed: Displayed<'_>,
+    deadline: Option<Instant>,
+) -> Option<PrContext> {
+    if deadline_expired(deadline) {
+        return Some(PrContext::Unknown(SHARED_DEADLINE_REASON.to_string()));
+    }
+    let result = read_with_inner(path, gh, sykli, displayed, deadline);
+    if deadline_expired(deadline) {
+        Some(PrContext::Unknown(SHARED_DEADLINE_REASON.to_string()))
+    } else {
+        result
+    }
+}
+
+/// As [`read_until`], with the `gh` and `sykli` commands built by the caller
+/// so a test can put fake programs on the answer path and log their argv.
+fn read_with_inner(
+    path: &Path,
+    gh: &mut Command,
+    sykli: &mut Command,
+    displayed: Displayed<'_>,
+    deadline: Option<Instant>,
+) -> Option<PrContext> {
+    let branch = match current_branch_until(path, deadline) {
         Ok(Some(branch)) => branch,
         // An observed detached HEAD: silent absence.
         Ok(None) => return None,
@@ -224,7 +276,7 @@ fn read_with(
         ))));
     }
     if let Some(expected) = displayed.head {
-        match current_head(path) {
+        match current_head_until(path, deadline) {
             Ok(head) if head == expected => {}
             Ok(head) => {
                 return Some(PrContext::Unknown(one_line(&format!(
@@ -236,7 +288,7 @@ fn read_with(
             Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
         }
     }
-    let (git_dir, common_dir) = match git_dirs(path) {
+    let (git_dir, common_dir) = match git_dirs_until(path, deadline) {
         Ok(dirs) => dirs,
         Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
     };
@@ -249,25 +301,26 @@ fn read_with(
         // remote is unknown. Said as unknown WITHOUT asking `gh` — a read
         // whose scope cannot be verified is not made at all.
         GitHubRemote::Unknown(why) => Some(PrContext::Unknown(why)),
-        GitHubRemote::Named { name, owner, repo } => match open_pr_read(gh, &branch, &owner, &repo)
-        {
-            // No open PR of this repository for the branch: silent absence.
-            Ok(None) => None,
-            Ok(Some(pr)) => {
-                let status = match sykli_pr_read(sykli, pr.number, &name) {
-                    Ok(record) => StatusRead::Read(record),
-                    Err(reason) => StatusRead::Unknown(reason),
-                };
-                Some(PrContext::Open(PrStatus {
-                    number: pr.number,
-                    branch: pr.head_ref_name.unwrap_or_default(),
-                    title: pr.title,
-                    state: pr.state,
-                    status,
-                }))
+        GitHubRemote::Named { name, owner, repo } => {
+            match open_pr_read_until(gh, &branch, &owner, &repo, deadline) {
+                // No open PR of this repository for the branch: silent absence.
+                Ok(None) => None,
+                Ok(Some(pr)) => {
+                    let status = match sykli_pr_read_until(sykli, pr.number, &name, deadline) {
+                        Ok(record) => StatusRead::Read(record),
+                        Err(reason) => StatusRead::Unknown(reason),
+                    };
+                    Some(PrContext::Open(PrStatus {
+                        number: pr.number,
+                        branch: pr.head_ref_name.unwrap_or_default(),
+                        title: pr.title,
+                        state: pr.state,
+                        status,
+                    }))
+                }
+                Err(reason) => Some(PrContext::Unknown(reason)),
             }
-            Err(reason) => Some(PrContext::Unknown(reason)),
-        },
+        }
     }
 }
 
@@ -275,11 +328,17 @@ fn read_with(
 /// HEAD — `symbolic-ref -q` exits 1 exactly when HEAD is not a symbolic
 /// ref — and reads as silent absence. `Err` is a read that failed, timed
 /// out or answered unreadably: said as unknown, never assumed absent.
+#[cfg(test)]
 fn current_branch(path: &Path) -> Result<Option<String>, String> {
-    let out = local("git", path)
-        .args(["symbolic-ref", "-q", "--short", "HEAD"])
-        .output_bounded()
-        .map_err(|err| format!("cannot read the checked-out branch: {err}"))?;
+    current_branch_until(path, None)
+}
+
+fn current_branch_until(path: &Path, deadline: Option<Instant>) -> Result<Option<String>, String> {
+    let out = read_output(
+        local("git", path).args(["symbolic-ref", "-q", "--short", "HEAD"]),
+        deadline,
+    )
+    .map_err(|err| format!("cannot read the checked-out branch: {err}"))?;
     match out.status.code() {
         Some(0) => {
             let branch = std::str::from_utf8(&out.stdout)
@@ -297,10 +356,8 @@ fn current_branch(path: &Path) -> Result<Option<String>, String> {
 
 /// The OID of the commit HEAD points at, for the displayed-tip check.
 /// `Err` where the read failed or answered unreadably — said as unknown.
-fn current_head(path: &Path) -> Result<String, String> {
-    let out = local("git", path)
-        .args(["rev-parse", "HEAD"])
-        .output_bounded()
+fn current_head_until(path: &Path, deadline: Option<Instant>) -> Result<String, String> {
+    let out = read_output(local("git", path).args(["rev-parse", "HEAD"]), deadline)
         .map_err(|err| format!("cannot read the checked-out revision: {err}"))?;
     if !out.status.success() {
         return Err(format!("git rev-parse HEAD failed (exit {})", out.status));
@@ -318,16 +375,22 @@ fn current_head(path: &Path) -> Result<String, String> {
 /// `Err` where the read failed or answered unreadably — said as unknown:
 /// no config files can be named, so no remote can be verified, and
 /// absence is never assumed.
+#[cfg(test)]
 fn git_dirs(path: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let out = local("git", path)
-        .args([
+    git_dirs_until(path, None)
+}
+
+fn git_dirs_until(path: &Path, deadline: Option<Instant>) -> Result<(PathBuf, PathBuf), String> {
+    let out = read_output(
+        local("git", path).args([
             "rev-parse",
             "--path-format=absolute",
             "--absolute-git-dir",
             "--git-common-dir",
-        ])
-        .output_bounded()
-        .map_err(|err| format!("cannot name the git directory: {err}"))?;
+        ]),
+        deadline,
+    )
+    .map_err(|err| format!("cannot name the git directory: {err}"))?;
     if !out.status.success() {
         return Err(format!("git rev-parse failed (exit {})", out.status));
     }
@@ -846,11 +909,22 @@ fn named(value: &Value, key: &str) -> Option<String> {
 /// empty answer — no open PR of this repository for the branch, silent
 /// absence. Any failure is `Err`: the caller says unknown, never a
 /// fabricated status.
+#[cfg(test)]
 fn open_pr_read(
     cmd: &mut Command,
     branch: &str,
     owner: &str,
     repo: &str,
+) -> Result<Option<GhPr>, String> {
+    open_pr_read_until(cmd, branch, owner, repo, None)
+}
+
+fn open_pr_read_until(
+    cmd: &mut Command,
+    branch: &str,
+    owner: &str,
+    repo: &str,
+    deadline: Option<Instant>,
 ) -> Result<Option<GhPr>, String> {
     // One read, scoped explicitly with `--repo github.com/owner/repo` — the
     // [HOST/]OWNER/REPO form — so a different GitHub CLI default repository
@@ -861,8 +935,8 @@ fn open_pr_read(
     // miss a matching PR beyond gh's default 30; the bounded runner's
     // output cap bounds the answer.
     let repo_scope = format!("github.com/{owner}/{repo}");
-    let out = cmd
-        .args([
+    let out = read_output(
+        cmd.args([
             "pr",
             "list",
             "--head",
@@ -875,9 +949,10 @@ fn open_pr_read(
             &repo_scope,
             "--json",
             "number,title,state,url,headRefName,headRepositoryOwner,headRepository",
-        ])
-        .output_bounded()
-        .map_err(|error| one_line(&format!("gh could not be asked: {error}")))?;
+        ]),
+        deadline,
+    )
+    .map_err(|error| one_line(&format!("gh could not be asked: {error}")))?;
     if !out.status.success() {
         return Err(one_line(&match scrubbed_stderr(&out.stderr).as_str() {
             "" => format!("gh pr list failed (exit {})", out.status),
@@ -922,12 +997,23 @@ fn open_pr_read(
 /// repository and display another repository's review, gate and CI against
 /// this PR. An old sykli that does not know `--pr` or `--remote` fails
 /// here and reads as unknown — fail-closed, never a guessed status.
+#[cfg(test)]
 fn sykli_pr_read(cmd: &mut Command, number: u64, remote: &str) -> Result<PrRecord, String> {
+    sykli_pr_read_until(cmd, number, remote, None)
+}
+
+fn sykli_pr_read_until(
+    cmd: &mut Command,
+    number: u64,
+    remote: &str,
+    deadline: Option<Instant>,
+) -> Result<PrRecord, String> {
     let number_text = number.to_string();
-    let out = cmd
-        .args(["status", "--pr", &number_text, "--json", "--remote", remote])
-        .output_bounded()
-        .map_err(|error| one_line(&format!("sykli could not be asked: {error}")))?;
+    let out = read_output(
+        cmd.args(["status", "--pr", &number_text, "--json", "--remote", remote]),
+        deadline,
+    )
+    .map_err(|error| one_line(&format!("sykli could not be asked: {error}")))?;
     // The contract's exit codes: 0 the document was emitted (work may be
     // unfinished — read `missing`); 2 the PR could not be resolved at all,
     // no document emitted. Any non-zero exit reads as unknown, never as a
@@ -1202,6 +1288,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+    use std::time::Duration;
 
     const OWNER: &str = "false-systems";
     const REPO: &str = "leon";
@@ -2146,6 +2233,17 @@ mod tests {
         sykli: Option<PathBuf>,
         displayed: Displayed<'_>,
     ) -> Option<PrContext> {
+        read_e2e_bounded(dir, root, gh, sykli, displayed, None)
+    }
+
+    fn read_e2e_bounded(
+        dir: &Path,
+        root: &Path,
+        gh: Option<PathBuf>,
+        sykli: Option<PathBuf>,
+        displayed: Displayed<'_>,
+        deadline: Option<Instant>,
+    ) -> Option<PrContext> {
         let mut gh_cmd = gh.map_or_else(
             || Command::new(dir.join("gh-missing")),
             |script| fake_command(&script),
@@ -2154,7 +2252,89 @@ mod tests {
             || Command::new(dir.join("sykli-missing")),
             |script| fake_command(&script),
         );
-        read_with(root, &mut gh_cmd, &mut sykli_cmd, displayed)
+        match deadline {
+            Some(deadline) => {
+                read_with_until(root, &mut gh_cmd, &mut sykli_cmd, displayed, Some(deadline))
+            }
+            None => read_with(root, &mut gh_cmd, &mut sykli_cmd, displayed),
+        }
+    }
+
+    #[test]
+    fn an_expired_shared_deadline_starts_no_reads() {
+        let dir = temp_dir("deadline-expired");
+        let root = git_repo(&dir, REMOTE_CONFIG, false);
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let sykli = fake_program(
+            &dir,
+            "sykli",
+            0,
+            include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
+            "",
+        );
+
+        let found = read_e2e_bounded(
+            &dir,
+            &root,
+            Some(gh),
+            Some(sykli),
+            Displayed::default(),
+            Some(Instant::now() - Duration::from_secs(1)),
+        );
+
+        assert!(
+            matches!(&found, Some(PrContext::Unknown(reason)) if reason.contains(SHARED_DEADLINE_REASON)),
+            "{found:?}"
+        );
+        assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
+        assert!(argv_of(&dir, "sykli").is_none(), "sykli was asked");
+    }
+
+    #[test]
+    fn a_shared_deadline_kills_active_children_and_starts_no_followup() {
+        let dir = temp_dir("deadline-active");
+        let root = git_repo(&dir, REMOTE_CONFIG, false);
+        let gh = fake_program(&dir, "gh", 0, "", "");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nsleep 5\n",
+                dir.join("gh.argv").display()
+            ),
+        )
+        .unwrap();
+        let sykli = fake_program(
+            &dir,
+            "sykli",
+            0,
+            include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
+            "",
+        );
+        let started = Instant::now();
+
+        let found = read_e2e_bounded(
+            &dir,
+            &root,
+            Some(gh),
+            Some(sykli),
+            Displayed::default(),
+            Some(started + Duration::from_millis(500)),
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the shared deadline did not stop the read in {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&found, Some(PrContext::Unknown(reason)) if reason.contains(SHARED_DEADLINE_REASON)),
+            "{found:?}"
+        );
+        assert!(argv_of(&dir, "gh").is_some(), "the slow gh never started");
+        assert!(
+            argv_of(&dir, "sykli").is_none(),
+            "sykli started after the shared deadline"
+        );
     }
 
     #[test]
