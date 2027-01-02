@@ -69,9 +69,13 @@ git's own order (common config, the worktree's own config, then
 is a deliberate strict subset of git's config syntax — any form it does
 not understand inside a scope-deciding section says unknown WITHOUT asking
 `gh` (see `fixtures/sykli-status-pr.v1.fixture.PROVENANCE.md`). Both reads
-ride the LEON-PROC bounded runner (10 s / 1 MiB per stream); the slice is
-projection-only — it writes nothing, fetches nothing, posts nothing — and
-never touches the branch-status proof, which stays the proof source. The
+ride the LEON-PROC bounded runner (10 s / 1 MiB per stream). A hard cap of four
+checkout readers overlaps independent reads without unbounded process fan-out,
+and results are restored to checkout order. One absolute 10 s deadline covers
+the whole PR-status pass: queued reads do not start after it, late results say
+unknown, and each child uses the earlier of that deadline and its own limit. The
+slice is projection-only — it writes nothing, fetches nothing, posts nothing —
+and never touches the branch-status proof, which stays the proof source. The
 read runs only in the desktop cockpit, composed at the Express refresh:
 `Brief::read` is shared with the offline Linux reporter, which composes no
 PR context and makes no network read (the report format carries none). The

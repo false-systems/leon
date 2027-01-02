@@ -4,11 +4,15 @@
 
 A native Linux and macOS window onto work recorded by Toimija, Sykli, Vessa and Ohjaa.
 Leon reads local events, not conversations. No server or background service.
-One bounded exception: the Express refresh asks `gh` once for the checked-out
+One bounded exception: the Express refresh asks `gh` once for each checked-out
 branch's open pull request and `sykli status --pr` once for its standing, only
-where the checkout's own Git config names a GitHub remote — read-only, 10 s
-bounded, nothing written, and said as unknown where a read fails. The Linux
-report command makes no network read. An event is not a proof or a permission.
+where that checkout's own Git config names a GitHub remote. At most four
+checkout readers run concurrently, with results kept in checkout order. One
+shared 10 s deadline covers the PR-status pass: queued work does not start after
+it and late results say unknown. Every child is also individually read-only and
+10 s / 1 MiB bounded, writes nothing, and says unknown where a read fails. The
+Linux report command makes no network read. An event is not a proof or a
+permission.
 
 ## Open
 
@@ -39,8 +43,13 @@ is a saved snapshot, independent of the local desktop session.
 
 **Now** opens with one row per open Toimija session in the selected
 checkouts or outside repositories on this computer: agent,
-task, latest step. It polls `toimija sessions --json` in the selected
-checkouts and `--outside-repos` for workspace sessions every five seconds.
+task, latest step. Session markers and targeted Git metadata trigger a refresh
+after a short coalescing window. Running tools are sampled every 200 ms and
+applied directly to their own lines, without a full board read. Full reads use
+`toimija sessions --json` in the selected checkouts and `--outside-repos` for
+workspace sessions; a five-second fallback covers other working-tree changes,
+abnormal process exits and missed notifications. Read-only access notifications
+are ignored so Leon's own reads cannot cause a refresh loop.
 It can't see unwrapped agents. An open session can be idle.
 Use `toimija intent "Fix the failing login test"` inside a session to update
 its task. A role, name or branch can identify the session, not the goal.
@@ -277,18 +286,23 @@ On Linux use **Ctrl** wherever the table shows **⌘**.
 
 ## Local data
 
-While open, Leon reads each pinned Git common directory's `false/occurrences` and
-`$XDG_CONFIG_HOME/ohjaa/occurrences` (default `~/.config/ohjaa/occurrences`)
-every two seconds. Up to 200 named JSON records per source, 64 KiB each.
-A store not created yet has no retained records. Malformed files, unreadable
-sources and incomplete links are reported as gaps. `--check` prints counts,
-with exit 4 on partial coverage, 1 on failure, 2 on usage errors, 0 otherwise.
+While open, Leon watches each pinned Git common directory's `false/occurrences`
+and `$XDG_CONFIG_HOME/ohjaa/occurrences` (default
+`~/.config/ohjaa/occurrences`) for create, modify and remove notifications.
+Bursts are coalesced before a reread, and a two-second fallback rescan covers
+missed notifications. Read-only access notifications are ignored. Up to 200
+named JSON records per source, 64 KiB each. A store not created yet has no
+retained records. Malformed files, unreadable sources and incomplete links are
+reported as gaps. `--check` prints counts, with exit 4 on partial coverage, 1
+on failure, 2 on usage errors, 0 otherwise.
 
 SQLite mirrors the pinned stores in the private `events.sqlite3` in Leon's
 local data folder (see [Open](#open)). This is a rebuildable index, not an archive.
 It contains local names and identifiers, not transcripts, decision bodies
 or raw payloads. Git titles and Ohjaa list output stay in memory only.
-Nothing is sent anywhere.
+Local record reads send nothing. The Express PR-status exception documented
+above does send the repository/branch lookup to GitHub and the PR lookup to
+Sykli; the Linux report and `--check` make no network read.
 
 Leon's contract reads, their read scope and the vendored contract pins are
 registered in [contracts.md](contracts.md); the saved Linux report shape is

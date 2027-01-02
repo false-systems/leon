@@ -20,6 +20,17 @@ pub struct Snapshot {
     pub incomplete: BTreeSet<String>,
 }
 
+pub(crate) fn toimija_state_dir() -> Option<PathBuf> {
+    let path = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    path("TOIMIJA_STATE_DIR")
+        .or_else(|| path("XDG_STATE_HOME").map(|p| p.join("toimija")))
+        .or_else(|| path("HOME").map(|p| p.join(".local/state/toimija")))
+}
+
 impl Snapshot {
     pub fn can_reuse_titles(&self, events: &[Event], age: std::time::Duration) -> bool {
         self.events == events
@@ -52,15 +63,7 @@ impl Snapshot {
     }
 
     pub(crate) fn load_titles(&mut self) {
-        let path = |name| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let Some(root) = path("TOIMIJA_STATE_DIR")
-            .or_else(|| path("XDG_STATE_HOME").map(|p| p.join("toimija")))
-            .or_else(|| path("HOME").map(|p| p.join(".local/state/toimija")))
-        else {
+        let Some(root) = toimija_state_dir() else {
             return;
         };
         let dir = root.join(".toimija/work");
@@ -132,6 +135,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
 pub struct Sources {
     clones: Vec<(String, PathBuf, PathBuf)>,
     missing: Vec<String>,
@@ -175,6 +179,17 @@ impl Sources {
             .iter()
             .map(|(name, _, path)| (name.clone(), path.clone()))
             .collect()
+    }
+
+    pub(crate) fn common_roots(&self) -> Vec<PathBuf> {
+        self.clones
+            .iter()
+            .map(|(_, common, _)| common.clone())
+            .collect()
+    }
+
+    pub(crate) fn knowledge_root(&self) -> &Path {
+        &self.knowledge
     }
 
     pub fn read(&self) -> Snapshot {

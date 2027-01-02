@@ -42,7 +42,12 @@
 //!
 //! Every subprocess rides the same bounded runner as every other external
 //! read (10 s / 1 MiB per stream, kill + reap + said — LEON-PROC,
-//! `src/child.rs` through `src/local.rs`). Projection-only: the read
+//! `src/child.rs` through `src/local.rs`). Related checkout subprocesses share
+//! one absolute Express-refresh deadline: queued work does not start after it
+//! and late results say unknown. Local config reads accept only regular files,
+//! cap each at 1 MiB, and check that deadline before and after reading; this
+//! does not claim to interrupt a kernel-stalled regular-file read.
+//! Projection-only: the read
 //! writes nothing, fetches nothing, posts nothing. The lines are composed
 //! at the on-demand Express refresh (`src/ui/briefing.rs`) — NOT inside
 //! `Brief::read()`, which the offline Linux reporter also runs and which
@@ -51,13 +56,22 @@
 //! branch-status proof, which stays the proof source.
 
 use serde_json::Value;
+use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 
 use crate::local::{BoundedOutput, local};
 
 /// The `sykli-status-pr.v1` schema this consumer reads.
 const SYKLI_PR_SCHEMA: &str = "sykli-status-pr.v1";
+pub(crate) const SHARED_DEADLINE_REASON: &str = "PR status refresh exceeded its shared deadline";
+/// Local config files are bounded independently of subprocess output caps.
+const CONFIG_READ_CAP: usize = 1 << 20;
 
 /// The PR context of the branch checked out at one checkout. `None` (what
 /// [`read`] returns) is the silent absence: no GitHub remote, a detached
@@ -166,23 +180,25 @@ pub struct Displayed<'a> {
 }
 
 /// The PR context of the branch checked out at `path`, or `None` where
-/// there is nothing to ask about. Every read is bounded.
-fn read(path: &Path, displayed: Displayed<'_>) -> Option<PrContext> {
-    read_with(
+/// there is nothing to ask about. Every read shares `deadline`.
+fn read_until(path: &Path, displayed: Displayed<'_>, deadline: Instant) -> Option<PrContext> {
+    read_with_until(
         path,
         &mut local("gh", path),
         &mut local("sykli", path),
         displayed,
+        Some(deadline),
     )
 }
 
-/// The cockpit's PR lines for the checkout at `path`: the headline first,
-/// then the detail lines. Empty is the silent absence — no GitHub remote,
-/// an observed detached HEAD, or no open PR. Composed only by the desktop
-/// cockpit's Express refresh; the offline Linux reporter never calls this
-/// and makes no network read.
-pub fn lines(path: &Path, displayed: Displayed<'_>) -> Vec<String> {
-    compose(read(path, displayed))
+/// The cockpit's PR lines for one checkout. Child subprocesses share the
+/// absolute deadline and late results are rejected. Local config reads are
+/// capped and check that deadline between chunks; a kernel-stalled filesystem
+/// syscall cannot be canceled from userspace. Empty is silent absence — no
+/// GitHub remote, an observed detached HEAD, or no open PR. Composed only by
+/// the desktop Express refresh; the offline Linux reporter makes no read.
+pub fn lines_until(path: &Path, displayed: Displayed<'_>, deadline: Instant) -> Vec<String> {
+    compose(read_until(path, displayed, deadline))
 }
 
 /// The display lines of one composed context (pure, pinned by tests).
@@ -195,16 +211,64 @@ fn compose(context: Option<PrContext>) -> Vec<String> {
     lines
 }
 
-/// As [`read`], with the `gh` and `sykli` commands built by the caller —
-/// so a test can put fake programs on the answer path and log the argv
-/// they were given.
+/// Run one child with the earlier of the shared deadline and its own limit.
+fn read_output(
+    cmd: &mut Command,
+    deadline: Option<Instant>,
+) -> Result<std::process::Output, String> {
+    match deadline {
+        Some(deadline) => {
+            let child_deadline = deadline.min(Instant::now() + crate::child::CHILD_WAITS);
+            cmd.output_bounded_until(child_deadline)
+        }
+        None => cmd.output_bounded(),
+    }
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Test entry point with the original independent per-child bounds.
+#[cfg(test)]
 fn read_with(
     path: &Path,
     gh: &mut Command,
     sykli: &mut Command,
     displayed: Displayed<'_>,
 ) -> Option<PrContext> {
-    let branch = match current_branch(path) {
+    read_with_until(path, gh, sykli, displayed, None)
+}
+
+/// Reject queued work before it starts and late results before they render.
+fn read_with_until(
+    path: &Path,
+    gh: &mut Command,
+    sykli: &mut Command,
+    displayed: Displayed<'_>,
+    deadline: Option<Instant>,
+) -> Option<PrContext> {
+    if deadline_expired(deadline) {
+        return Some(PrContext::Unknown(SHARED_DEADLINE_REASON.to_string()));
+    }
+    let result = read_with_inner(path, gh, sykli, displayed, deadline);
+    if deadline_expired(deadline) {
+        Some(PrContext::Unknown(SHARED_DEADLINE_REASON.to_string()))
+    } else {
+        result
+    }
+}
+
+/// As [`read_until`], with the `gh` and `sykli` commands built by the caller
+/// so a test can put fake programs on the answer path and log their argv.
+fn read_with_inner(
+    path: &Path,
+    gh: &mut Command,
+    sykli: &mut Command,
+    displayed: Displayed<'_>,
+    deadline: Option<Instant>,
+) -> Option<PrContext> {
+    let branch = match current_branch_until(path, deadline) {
         Ok(Some(branch)) => branch,
         // An observed detached HEAD: silent absence.
         Ok(None) => return None,
@@ -224,7 +288,7 @@ fn read_with(
         ))));
     }
     if let Some(expected) = displayed.head {
-        match current_head(path) {
+        match current_head_until(path, deadline) {
             Ok(head) if head == expected => {}
             Ok(head) => {
                 return Some(PrContext::Unknown(one_line(&format!(
@@ -236,11 +300,11 @@ fn read_with(
             Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
         }
     }
-    let (git_dir, common_dir) = match git_dirs(path) {
+    let (git_dir, common_dir) = match git_dirs_until(path, deadline) {
         Ok(dirs) => dirs,
         Err(reason) => return Some(PrContext::Unknown(one_line(&reason))),
     };
-    match github_remote(&git_dir, &common_dir, &branch) {
+    match github_remote_until(&git_dir, &common_dir, &branch, deadline) {
         // No GitHub remote in the clone's config: no PR can exist here —
         // silent absence, and no network read where none can answer.
         GitHubRemote::None => None,
@@ -249,25 +313,26 @@ fn read_with(
         // remote is unknown. Said as unknown WITHOUT asking `gh` — a read
         // whose scope cannot be verified is not made at all.
         GitHubRemote::Unknown(why) => Some(PrContext::Unknown(why)),
-        GitHubRemote::Named { name, owner, repo } => match open_pr_read(gh, &branch, &owner, &repo)
-        {
-            // No open PR of this repository for the branch: silent absence.
-            Ok(None) => None,
-            Ok(Some(pr)) => {
-                let status = match sykli_pr_read(sykli, pr.number, &name) {
-                    Ok(record) => StatusRead::Read(record),
-                    Err(reason) => StatusRead::Unknown(reason),
-                };
-                Some(PrContext::Open(PrStatus {
-                    number: pr.number,
-                    branch: pr.head_ref_name.unwrap_or_default(),
-                    title: pr.title,
-                    state: pr.state,
-                    status,
-                }))
+        GitHubRemote::Named { name, owner, repo } => {
+            match open_pr_read_until(gh, &branch, &owner, &repo, deadline) {
+                // No open PR of this repository for the branch: silent absence.
+                Ok(None) => None,
+                Ok(Some(pr)) => {
+                    let status = match sykli_pr_read_until(sykli, pr.number, &name, deadline) {
+                        Ok(record) => StatusRead::Read(record),
+                        Err(reason) => StatusRead::Unknown(reason),
+                    };
+                    Some(PrContext::Open(PrStatus {
+                        number: pr.number,
+                        branch: pr.head_ref_name.unwrap_or_default(),
+                        title: pr.title,
+                        state: pr.state,
+                        status,
+                    }))
+                }
+                Err(reason) => Some(PrContext::Unknown(reason)),
             }
-            Err(reason) => Some(PrContext::Unknown(reason)),
-        },
+        }
     }
 }
 
@@ -275,11 +340,17 @@ fn read_with(
 /// HEAD — `symbolic-ref -q` exits 1 exactly when HEAD is not a symbolic
 /// ref — and reads as silent absence. `Err` is a read that failed, timed
 /// out or answered unreadably: said as unknown, never assumed absent.
+#[cfg(test)]
 fn current_branch(path: &Path) -> Result<Option<String>, String> {
-    let out = local("git", path)
-        .args(["symbolic-ref", "-q", "--short", "HEAD"])
-        .output_bounded()
-        .map_err(|err| format!("cannot read the checked-out branch: {err}"))?;
+    current_branch_until(path, None)
+}
+
+fn current_branch_until(path: &Path, deadline: Option<Instant>) -> Result<Option<String>, String> {
+    let out = read_output(
+        local("git", path).args(["symbolic-ref", "-q", "--short", "HEAD"]),
+        deadline,
+    )
+    .map_err(|err| format!("cannot read the checked-out branch: {err}"))?;
     match out.status.code() {
         Some(0) => {
             let branch = std::str::from_utf8(&out.stdout)
@@ -297,10 +368,8 @@ fn current_branch(path: &Path) -> Result<Option<String>, String> {
 
 /// The OID of the commit HEAD points at, for the displayed-tip check.
 /// `Err` where the read failed or answered unreadably — said as unknown.
-fn current_head(path: &Path) -> Result<String, String> {
-    let out = local("git", path)
-        .args(["rev-parse", "HEAD"])
-        .output_bounded()
+fn current_head_until(path: &Path, deadline: Option<Instant>) -> Result<String, String> {
+    let out = read_output(local("git", path).args(["rev-parse", "HEAD"]), deadline)
         .map_err(|err| format!("cannot read the checked-out revision: {err}"))?;
     if !out.status.success() {
         return Err(format!("git rev-parse HEAD failed (exit {})", out.status));
@@ -318,16 +387,22 @@ fn current_head(path: &Path) -> Result<String, String> {
 /// `Err` where the read failed or answered unreadably — said as unknown:
 /// no config files can be named, so no remote can be verified, and
 /// absence is never assumed.
+#[cfg(test)]
 fn git_dirs(path: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let out = local("git", path)
-        .args([
+    git_dirs_until(path, None)
+}
+
+fn git_dirs_until(path: &Path, deadline: Option<Instant>) -> Result<(PathBuf, PathBuf), String> {
+    let out = read_output(
+        local("git", path).args([
             "rev-parse",
             "--path-format=absolute",
             "--absolute-git-dir",
             "--git-common-dir",
-        ])
-        .output_bounded()
-        .map_err(|err| format!("cannot name the git directory: {err}"))?;
+        ]),
+        deadline,
+    )
+    .map_err(|err| format!("cannot name the git directory: {err}"))?;
     if !out.status.success() {
         return Err(format!("git rev-parse failed (exit {})", out.status));
     }
@@ -372,7 +447,81 @@ enum GitHubRemote {
     Unknown(String),
 }
 
+/// Read one config without allowing a FIFO or an unbounded file to hold the
+/// refresh. O_NONBLOCK makes opening a Unix FIFO return immediately; the
+/// metadata check then rejects it before any read. Regular files are capped
+/// both from metadata and from the bytes actually returned (for procfs-like
+/// files whose metadata length is zero). As with any synchronous filesystem
+/// read, a kernel-stalled regular file cannot be interrupted from userspace.
+fn read_config_until(path: &Path, deadline: Option<Instant>) -> std::io::Result<String> {
+    let expired = || std::io::Error::new(std::io::ErrorKind::TimedOut, SHARED_DEADLINE_REASON);
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config exceeds the 1 MiB read cap",
+        )
+    };
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let mut file = options.open(path)?;
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    let metadata = file.metadata()?;
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config is not a regular file",
+        ));
+    }
+    if metadata.len() > CONFIG_READ_CAP as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if deadline_expired(deadline) {
+            return Err(expired());
+        }
+        let want = (CONFIG_READ_CAP + 1 - bytes.len()).min(chunk.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(read) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if bytes.len() > CONFIG_READ_CAP {
+                    return Err(too_large());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if deadline_expired(deadline) {
+        return Err(expired());
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
 fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemote {
+    github_remote_until(git_dir, common_dir, branch, None)
+}
+
+fn github_remote_until(
+    git_dir: &Path,
+    common_dir: &Path,
+    branch: &str,
+    deadline: Option<Instant>,
+) -> GitHubRemote {
     let mut remotes: Vec<(String, String)> = Vec::new();
     let mut branch_remotes: Vec<(String, String)> = Vec::new();
     let mut unreadable: Option<String> = None;
@@ -389,7 +538,7 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
     }
     for dir in dirs {
         let path = dir.join("config");
-        match std::fs::read_to_string(&path) {
+        match read_config_until(&path, deadline) {
             Ok(text) => match config_scope(&text) {
                 Ok(parsed) => {
                     worktree_config |= parsed.worktree_config;
@@ -403,6 +552,11 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
                     }
                 }
             },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut && deadline_expired(deadline) =>
+            {
+                return GitHubRemote::Unknown(SHARED_DEADLINE_REASON.to_string());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if unreadable.is_none() {
@@ -413,7 +567,7 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
     }
     if worktree_config {
         let path = git_dir.join("config.worktree");
-        match std::fs::read_to_string(&path) {
+        match read_config_until(&path, deadline) {
             Ok(text) => match config_scope(&text) {
                 Ok(parsed) => {
                     has_include |= parsed.has_include;
@@ -426,6 +580,11 @@ fn github_remote(git_dir: &Path, common_dir: &Path, branch: &str) -> GitHubRemot
                     }
                 }
             },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut && deadline_expired(deadline) =>
+            {
+                return GitHubRemote::Unknown(SHARED_DEADLINE_REASON.to_string());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if unreadable.is_none() {
@@ -846,11 +1005,22 @@ fn named(value: &Value, key: &str) -> Option<String> {
 /// empty answer — no open PR of this repository for the branch, silent
 /// absence. Any failure is `Err`: the caller says unknown, never a
 /// fabricated status.
+#[cfg(test)]
 fn open_pr_read(
     cmd: &mut Command,
     branch: &str,
     owner: &str,
     repo: &str,
+) -> Result<Option<GhPr>, String> {
+    open_pr_read_until(cmd, branch, owner, repo, None)
+}
+
+fn open_pr_read_until(
+    cmd: &mut Command,
+    branch: &str,
+    owner: &str,
+    repo: &str,
+    deadline: Option<Instant>,
 ) -> Result<Option<GhPr>, String> {
     // One read, scoped explicitly with `--repo github.com/owner/repo` — the
     // [HOST/]OWNER/REPO form — so a different GitHub CLI default repository
@@ -861,8 +1031,8 @@ fn open_pr_read(
     // miss a matching PR beyond gh's default 30; the bounded runner's
     // output cap bounds the answer.
     let repo_scope = format!("github.com/{owner}/{repo}");
-    let out = cmd
-        .args([
+    let out = read_output(
+        cmd.args([
             "pr",
             "list",
             "--head",
@@ -875,9 +1045,10 @@ fn open_pr_read(
             &repo_scope,
             "--json",
             "number,title,state,url,headRefName,headRepositoryOwner,headRepository",
-        ])
-        .output_bounded()
-        .map_err(|error| one_line(&format!("gh could not be asked: {error}")))?;
+        ]),
+        deadline,
+    )
+    .map_err(|error| one_line(&format!("gh could not be asked: {error}")))?;
     if !out.status.success() {
         return Err(one_line(&match scrubbed_stderr(&out.stderr).as_str() {
             "" => format!("gh pr list failed (exit {})", out.status),
@@ -922,12 +1093,23 @@ fn open_pr_read(
 /// repository and display another repository's review, gate and CI against
 /// this PR. An old sykli that does not know `--pr` or `--remote` fails
 /// here and reads as unknown — fail-closed, never a guessed status.
+#[cfg(test)]
 fn sykli_pr_read(cmd: &mut Command, number: u64, remote: &str) -> Result<PrRecord, String> {
+    sykli_pr_read_until(cmd, number, remote, None)
+}
+
+fn sykli_pr_read_until(
+    cmd: &mut Command,
+    number: u64,
+    remote: &str,
+    deadline: Option<Instant>,
+) -> Result<PrRecord, String> {
     let number_text = number.to_string();
-    let out = cmd
-        .args(["status", "--pr", &number_text, "--json", "--remote", remote])
-        .output_bounded()
-        .map_err(|error| one_line(&format!("sykli could not be asked: {error}")))?;
+    let out = read_output(
+        cmd.args(["status", "--pr", &number_text, "--json", "--remote", remote]),
+        deadline,
+    )
+    .map_err(|error| one_line(&format!("sykli could not be asked: {error}")))?;
     // The contract's exit codes: 0 the document was emitted (work may be
     // unfinished — read `missing`); 2 the PR could not be resolved at all,
     // no document emitted. Any non-zero exit reads as unknown, never as a
@@ -1202,6 +1384,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+    use std::time::Duration;
 
     const OWNER: &str = "false-systems";
     const REPO: &str = "leon";
@@ -1244,6 +1427,14 @@ mod tests {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
         script
+    }
+
+    /// Execute a freshly written script through the existing shell. Directly
+    /// exec'ing it can race an inherited write handle on Linux (ETXTBSY).
+    fn fake_command(script: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.arg(script);
+        command
     }
 
     fn argv_of(dir: &Path, name: &str) -> Option<String> {
@@ -1808,6 +1999,87 @@ mod tests {
         (git_dir, common_dir)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_config_is_rejected_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = temp_dir("config-fifo");
+        let (git, common) = config_dirs(&dir, "", None);
+        let path = common.join("config");
+        fs::remove_file(&path).unwrap();
+        let native = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_git = git.clone();
+        let reader_common = common.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(github_remote_until(
+                &reader_git,
+                &reader_common,
+                "work",
+                Some(Instant::now() + Duration::from_secs(5)),
+            ));
+        });
+
+        let found = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a FIFO config read waited for a writer");
+        match found {
+            GitHubRemote::Unknown(why) => assert!(why.contains("regular file"), "{why}"),
+            other => panic!("expected an unreadable config, got {other:?}"),
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_fifo_config_is_rejected_before_reading() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::FromRawFd as _;
+
+        let dir = temp_dir("config-held-fifo");
+        let path = dir.join("config");
+        let native = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+        let fd = unsafe { libc::open(native.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        assert!(fd >= 0, "could not hold the FIFO open");
+        let _holder = unsafe { fs::File::from_raw_fd(fd) };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_config_until(
+                &reader_path,
+                Some(Instant::now() + Duration::from_secs(5)),
+            ));
+        });
+
+        let error = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a held FIFO config read blocked")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("regular file"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_over_the_read_cap_is_unknown() {
+        let dir = temp_dir("config-cap");
+        let path = dir.join("config");
+        fs::write(&path, vec![b'#'; CONFIG_READ_CAP + 1]).unwrap();
+        let error = read_config_until(&path, None).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("1 MiB"), "{error}");
+        let exact = dir.join("exact");
+        fs::write(&exact, vec![b'#'; CONFIG_READ_CAP]).unwrap();
+        assert_eq!(
+            read_config_until(&exact, None).unwrap().len(),
+            CONFIG_READ_CAP
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn the_scope_remote_is_the_branches_own_not_the_first_in_config() {
         let dir = temp_dir("scope");
@@ -1993,7 +2265,7 @@ mod tests {
     fn gh_is_asked_once_with_the_bounded_reads_argv() {
         let dir = temp_dir("ghargv");
         let gh = fake_program(&dir, "gh", 0, &gh_answer(11, OWNER, REPO), "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         let found = open_pr_read(&mut cmd, "work", OWNER, REPO).unwrap();
         let pr = found.expect("the matching PR is found");
         assert_eq!(pr.number, 11);
@@ -2012,11 +2284,11 @@ mod tests {
         // Another contributor's fork: same branch name, different head
         // repository — silent absence, never displayed as the local PR.
         let gh = fake_program(&dir, "gh", 0, &gh_answer(11, "someone-else", "leon"), "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         assert_eq!(open_pr_read(&mut cmd, "work", OWNER, REPO).unwrap(), None);
         // GitHub logins compare case-insensitively.
         let gh = fake_program(&dir, "gh2", 0, &gh_answer(11, "False-Systems", "LEON"), "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         assert!(
             open_pr_read(&mut cmd, "work", OWNER, REPO)
                 .unwrap()
@@ -2029,7 +2301,7 @@ mod tests {
         }])
         .to_string();
         let gh = fake_program(&dir, "gh3", 0, &answer, "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         let err = open_pr_read(&mut cmd, "work", OWNER, REPO).unwrap_err();
         assert!(err.contains("did not name the head repository"), "{err}");
     }
@@ -2039,30 +2311,30 @@ mod tests {
         let dir = temp_dir("ghbad");
         // Empty list: no open PR — silent absence.
         let gh = fake_program(&dir, "gh", 0, "[]", "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         assert_eq!(open_pr_read(&mut cmd, "work", OWNER, REPO).unwrap(), None);
         // Failures and unreadable answers: Err, never a fabricated status.
         let gh = fake_program(&dir, "gh2", 1, "", "auth required\n");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         let err = open_pr_read(&mut cmd, "work", OWNER, REPO).unwrap_err();
         assert!(err.contains("gh pr list failed"), "{err}");
         assert!(err.contains("auth required"), "{err}");
         let gh = fake_program(&dir, "gh3", 0, "not json", "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         assert!(
             open_pr_read(&mut cmd, "work", OWNER, REPO)
                 .unwrap_err()
                 .contains("answered unreadably")
         );
         let gh = fake_program(&dir, "gh4", 0, "{\"a\": 1}", "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         assert!(
             open_pr_read(&mut cmd, "work", OWNER, REPO)
                 .unwrap_err()
                 .contains("not a list")
         );
         let gh = fake_program(&dir, "gh5", 0, "[{\"title\": \"t\"}]", "");
-        let mut cmd = Command::new(&gh);
+        let mut cmd = fake_command(&gh);
         assert!(
             open_pr_read(&mut cmd, "work", OWNER, REPO)
                 .unwrap_err()
@@ -2082,7 +2354,7 @@ mod tests {
         let dir = temp_dir("sykliargv");
         let fixture = include_str!("../fixtures/sykli-status-pr.v1.fixture.json");
         let sykli = fake_program(&dir, "sykli", 0, fixture, "");
-        let mut cmd = Command::new(&sykli);
+        let mut cmd = fake_command(&sykli);
         let record = sykli_pr_read(&mut cmd, 332, "origin").unwrap();
         assert_eq!(record.review.state, ReviewState::Fresh);
         assert_eq!(record.missing, ["ci"]);
@@ -2092,16 +2364,16 @@ mod tests {
         );
         // Exit 2 (the PR could not be resolved): unknown, no document read.
         let sykli = fake_program(&dir, "sykli2", 2, "", "status: not a git repository\n");
-        let mut cmd = Command::new(&sykli);
+        let mut cmd = fake_command(&sykli);
         let err = sykli_pr_read(&mut cmd, 332, "origin").unwrap_err();
         assert!(err.contains("sykli status --pr failed"), "{err}");
         // An old sykli that does not know --pr or --remote fails the read.
         let sykli = fake_program(&dir, "sykli3", 1, "", "error: unexpected argument\n");
-        let mut cmd = Command::new(&sykli);
+        let mut cmd = fake_command(&sykli);
         assert!(sykli_pr_read(&mut cmd, 332, "origin").is_err());
         // Unreadable answers and unvalidating records: unknown.
         let sykli = fake_program(&dir, "sykli4", 0, "not json", "");
-        let mut cmd = Command::new(&sykli);
+        let mut cmd = fake_command(&sykli);
         assert!(
             sykli_pr_read(&mut cmd, 332, "origin")
                 .unwrap_err()
@@ -2114,7 +2386,7 @@ mod tests {
             "{\"schema\": \"sykli-status-pr.v2\"}",
             "",
         );
-        let mut cmd = Command::new(&sykli);
+        let mut cmd = fake_command(&sykli);
         assert!(
             sykli_pr_read(&mut cmd, 332, "origin")
                 .unwrap_err()
@@ -2138,9 +2410,108 @@ mod tests {
         sykli: Option<PathBuf>,
         displayed: Displayed<'_>,
     ) -> Option<PrContext> {
-        let mut gh_cmd = Command::new(gh.unwrap_or_else(|| dir.join("gh-missing")));
-        let mut sykli_cmd = Command::new(sykli.unwrap_or_else(|| dir.join("sykli-missing")));
-        read_with(root, &mut gh_cmd, &mut sykli_cmd, displayed)
+        read_e2e_bounded(dir, root, gh, sykli, displayed, None)
+    }
+
+    fn read_e2e_bounded(
+        dir: &Path,
+        root: &Path,
+        gh: Option<PathBuf>,
+        sykli: Option<PathBuf>,
+        displayed: Displayed<'_>,
+        deadline: Option<Instant>,
+    ) -> Option<PrContext> {
+        let mut gh_cmd = gh.map_or_else(
+            || Command::new(dir.join("gh-missing")),
+            |script| fake_command(&script),
+        );
+        let mut sykli_cmd = sykli.map_or_else(
+            || Command::new(dir.join("sykli-missing")),
+            |script| fake_command(&script),
+        );
+        match deadline {
+            Some(deadline) => {
+                read_with_until(root, &mut gh_cmd, &mut sykli_cmd, displayed, Some(deadline))
+            }
+            None => read_with(root, &mut gh_cmd, &mut sykli_cmd, displayed),
+        }
+    }
+
+    #[test]
+    fn an_expired_shared_deadline_starts_no_reads() {
+        let dir = temp_dir("deadline-expired");
+        let root = git_repo(&dir, REMOTE_CONFIG, false);
+        let gh = fake_program(&dir, "gh", 0, &gh_answer(332, OWNER, REPO), "");
+        let sykli = fake_program(
+            &dir,
+            "sykli",
+            0,
+            include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
+            "",
+        );
+
+        let found = read_e2e_bounded(
+            &dir,
+            &root,
+            Some(gh),
+            Some(sykli),
+            Displayed::default(),
+            Some(Instant::now() - Duration::from_secs(1)),
+        );
+
+        assert!(
+            matches!(&found, Some(PrContext::Unknown(reason)) if reason.contains(SHARED_DEADLINE_REASON)),
+            "{found:?}"
+        );
+        assert!(argv_of(&dir, "gh").is_none(), "gh was asked");
+        assert!(argv_of(&dir, "sykli").is_none(), "sykli was asked");
+    }
+
+    #[test]
+    fn a_shared_deadline_kills_active_children_and_starts_no_followup() {
+        let dir = temp_dir("deadline-active");
+        let root = git_repo(&dir, REMOTE_CONFIG, false);
+        let gh = fake_program(&dir, "gh", 0, "", "");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nsleep 5\n",
+                dir.join("gh.argv").display()
+            ),
+        )
+        .unwrap();
+        let sykli = fake_program(
+            &dir,
+            "sykli",
+            0,
+            include_str!("../fixtures/sykli-status-pr.v1.fixture.json"),
+            "",
+        );
+        let started = Instant::now();
+
+        let found = read_e2e_bounded(
+            &dir,
+            &root,
+            Some(gh),
+            Some(sykli),
+            Displayed::default(),
+            Some(started + Duration::from_millis(500)),
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the shared deadline did not stop the read in {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&found, Some(PrContext::Unknown(reason)) if reason.contains(SHARED_DEADLINE_REASON)),
+            "{found:?}"
+        );
+        assert!(argv_of(&dir, "gh").is_some(), "the slow gh never started");
+        assert!(
+            argv_of(&dir, "sykli").is_none(),
+            "sykli started after the shared deadline"
+        );
     }
 
     #[test]

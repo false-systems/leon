@@ -9,19 +9,40 @@ pub(super) use checks::Checks;
 mod route;
 pub(super) use detail::Drill;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Board {
     extra: Snapshot,
     pub(super) combined: std::cell::OnceCell<Snapshot>,
     rows: BTreeMap<String, Worker>,
     gaps: BTreeSet<String>,
+    // A transient ps failure is not a scan gap: replacing this state on the
+    // next sample must also withdraw the diagnostic and current-activity claim.
+    process_error: Option<String>,
+    activity_stale: bool,
     // Missing during an incomplete scan is not evidence that a session ended.
     // Keep the task boundary and expected repo paths; never render these sessions.
     missing: BTreeMap<String, Boundary>,
     partial_scans: BTreeSet<String>,
+    // Internal drill identity only; never rendered or serialized. Inherited
+    // across refreshes so removing old samples never makes an ID reusable.
+    next_sample_id: u64,
+}
+
+/// A board and the time its process snapshot was collected. Keeping this
+/// metadata separate from `ProcessSample` preserves sample equality checks.
+pub(super) struct BoardRead {
+    pub(super) board: Board,
+    pub(super) observe_at: i64,
+}
+
+impl BoardRead {
+    pub(super) fn install(mut self, previous: Option<&Board>) -> Board {
+        self.board.observe(previous, self.observe_at);
+        self.board
+    }
 }
 
 #[derive(Clone)]
@@ -43,6 +64,10 @@ const TOOLS: [(&str, &str, &str); 5] = [
     ("sykli", "Sykli", "Sykli active"),
     ("cargo", "Cargo", "Cargo active"),
 ];
+
+const PROCESS_STALE: &str = "Current tool activity unknown; previous samples are stale.";
+/// Bound top-level `toimija` readers and their two output-drain threads.
+const SESSION_READ_CONCURRENCY: usize = 4;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Tools([bool; TOOLS.len()]);
@@ -69,12 +94,197 @@ impl Tools {
     }
 }
 
+fn process_table(processes: &str) -> BTreeMap<u32, (u32, String)> {
+    process_table_with(processes, || {})
+}
+
+fn process_table_with(
+    processes: &str,
+    mut operation: impl FnMut(),
+) -> BTreeMap<u32, (u32, String)> {
+    let mut table = BTreeMap::new();
+    for line in processes.lines() {
+        operation();
+        let Some((pid, tail)) = line.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((parent, executable)) = tail.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
+            continue;
+        };
+        let Some(name) = executable.trim().rsplit('/').next() else {
+            continue;
+        };
+        table.insert(pid, (parent, name.to_owned()));
+    }
+    table
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ProcessSample {
+    sessions: Vec<(u32, u32, String)>,
+    activity: BTreeMap<u32, Tools>,
+}
+
+pub(super) struct ProcessRead {
+    pub(super) sample: ProcessSample,
+    pub(super) observed_at: i64,
+}
+
+impl ProcessSample {
+    fn parse(processes: &str) -> Self {
+        Self::parse_with(processes, || {})
+    }
+
+    #[cfg(test)]
+    fn parse_counted(processes: &str, operations: &mut usize) -> Self {
+        Self::parse_with(processes, || *operations += 1)
+    }
+
+    fn parse_with(processes: &str, mut operation: impl FnMut()) -> Self {
+        let processes = process_table_with(processes, &mut operation);
+        // Index direct children once instead of rescanning the whole table for
+        // every launcher. BTreeMap order keeps the session projection stable.
+        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&pid, (parent, _)) in &processes {
+            operation();
+            children.entry(*parent).or_default().push(pid);
+        }
+        let mut relevant = BTreeSet::new();
+        for (&pid, (_, name)) in &processes {
+            operation();
+            if name == "toimija" {
+                relevant.insert(pid);
+                if let Some(direct) = children.get(&pid) {
+                    for child in direct {
+                        operation();
+                        relevant.insert(*child);
+                    }
+                }
+            }
+        }
+        let sessions = relevant
+            .into_iter()
+            .filter_map(|pid| {
+                operation();
+                let (parent, name) = processes.get(&pid)?;
+                Some((pid, *parent, name.clone()))
+            })
+            .collect();
+        let activity = tool_activity_with(&processes, &mut operation);
+        Self { sessions, activity }
+    }
+
+    pub(super) fn sessions_match(&self, other: &Self) -> bool {
+        self.sessions == other.sessions
+    }
+
+    pub(super) fn activity_match(&self, other: &Self) -> bool {
+        self.activity == other.activity
+    }
+
+    pub(super) fn apply_to(&self, board: &mut Board) {
+        board.apply_activity(&self.activity);
+    }
+}
+
+/// Apply one successful process observation and advance its history. Calling
+/// this only for activity changes makes an unchanged tool look like it was seen
+/// once and leaves its last-seen time stale. Returns true when this sample
+/// recovers from a process failure.
+pub(super) fn observe_process_sample(
+    board: &mut Board,
+    previous: Option<&Board>,
+    sample: &ProcessSample,
+    now: i64,
+) -> bool {
+    let recovered = board.process_error.is_some() || board.activity_stale;
+    sample.apply_to(board);
+    board.observe(previous, now);
+    recovered
+}
+
+fn tool_activity(processes: &BTreeMap<u32, (u32, String)>) -> BTreeMap<u32, Tools> {
+    tool_activity_with(processes, || {})
+}
+
+fn tool_activity_with(
+    processes: &BTreeMap<u32, (u32, String)>,
+    mut operation: impl FnMut(),
+) -> BTreeMap<u32, Tools> {
+    let mut activity = BTreeMap::new();
+    for (pid, (_, name)) in processes {
+        operation();
+        let Some(step) = TOOLS.iter().position(|tool| tool.0 == name.as_str()) else {
+            continue;
+        };
+        let mut current = *pid;
+        for _ in 0..32 {
+            operation();
+            let Some((parent, process_name)) = processes.get(&current) else {
+                break;
+            };
+            if process_name == "leon" {
+                // Leon's own bounded readers observe work; they are not
+                // tool activity performed by the Toimija session above it.
+                break;
+            }
+            if process_name == "toimija" {
+                activity.entry(current).or_insert_with(Tools::default).0[step] = true;
+                break;
+            }
+            current = *parent;
+        }
+    }
+    activity
+}
+
+fn exit_error(subject: &str, out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let message = format!("{subject} exited {}", out.status);
+    if stderr.trim().is_empty() {
+        message
+    } else {
+        format!("{message}: {}", stderr.trim())
+    }
+}
+
+fn unix_now() -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp()
+}
+
+fn ps_output() -> Result<std::process::Output, String> {
+    std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .output_bounded()
+}
+
+pub(super) fn process_sample() -> std::io::Result<ProcessRead> {
+    let out = ps_output().map_err(std::io::Error::other)?;
+    // Capture in the reader, before parsing and executor/GPUI handoff. The
+    // timestamp describes this collection completing, not every process for
+    // the whole duration of the command.
+    let observed_at = unix_now();
+    if !out.status.success() {
+        return Err(std::io::Error::other(exit_error("ps", &out)));
+    }
+    Ok(ProcessRead {
+        sample: ProcessSample::parse(&String::from_utf8_lossy(&out.stdout)),
+        observed_at,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sample {
+    // Stable across board clones and unchanged-sample extensions.
+    id: u64,
     first: i64,
     last: i64,
     tools: Tools,
 }
+#[derive(Clone)]
 struct Tip {
     at: i64,
     repo: String,
@@ -83,6 +293,7 @@ struct Tip {
     subject: String,
 }
 
+#[derive(Clone)]
 struct Worker {
     source: String,
     agent: String,
@@ -93,6 +304,8 @@ struct Worker {
     pid: Option<u32>,
     running: Option<Tools>,
     samples: Vec<Sample>,
+    // Retain the high-water mark even when a task change clears visible samples.
+    sample_floor: i64,
     task_since: i64,
     marker_at: Option<i64>,
     line_no: usize,
@@ -193,6 +406,7 @@ impl Worker {
             pid: v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()),
             running: None,
             samples: vec![],
+            sample_floor: i64::MIN,
             line_no: 0,
             task_since: v["started_at"].as_i64()?,
             marker_at: v["last_seen_at"].as_i64(),
@@ -230,6 +444,9 @@ impl Board {
     // A tool that disappeared may have failed. Remember the observation,
     // never turn it into a result or keep it once the session disappears.
     pub(super) fn observe(&mut self, previous: Option<&Self>, now: i64) {
+        let mut next_sample_id = previous.map_or(self.next_sample_id, |old| {
+            self.next_sample_id.max(old.next_sample_id)
+        });
         if !self.partial_scans.is_empty()
             && let Some(previous) = previous
         {
@@ -264,6 +481,19 @@ impl Board {
             .map(|(_, w)| w.line_no)
             .collect();
         for (id, worker) in &mut self.rows {
+            // A clock can move backwards between any two transitions, not just
+            // while an unchanged sample is extended. Advance the high-water mark
+            // on every observation, including idle ones, before any branch.
+            let inherited_floor =
+                previous
+                    .and_then(|b| b.rows.get(id))
+                    .map_or(worker.sample_floor, |old| {
+                        old.samples.iter().fold(old.sample_floor, |floor, sample| {
+                            floor.max(sample.first).max(sample.last)
+                        })
+                    });
+            worker.sample_floor = worker.sample_floor.max(inherited_floor).max(now);
+            let observed_at = worker.sample_floor;
             if let Some(old) = previous
                 .and_then(|b| b.rows.get(id))
                 .filter(|old| old.started == worker.started)
@@ -279,7 +509,8 @@ impl Board {
                         && worker.running.is_some()
                         && let Some(s) = worker.samples.last_mut()
                     {
-                        s.last = now;
+                        s.last = s.last.max(observed_at);
+                        worker.sample_floor = worker.sample_floor.max(s.last);
                         continue;
                     }
                 }
@@ -300,14 +531,44 @@ impl Board {
                 }
             }
             if let Some(tool) = worker.running {
+                worker.sample_floor = observed_at;
+                let sample_id = next_sample_id;
+                next_sample_id = next_sample_id
+                    .checked_add(1)
+                    .expect("sample identity space exhausted");
                 worker.samples.push(Sample {
-                    first: now,
-                    last: now,
+                    id: sample_id,
+                    first: observed_at,
+                    last: observed_at,
                     tools: tool,
                 });
                 if worker.samples.len() > route::LIMIT + 1 {
                     worker.samples.remove(0);
                 }
+            }
+        }
+        self.next_sample_id = next_sample_id;
+    }
+
+    fn ingest_sessions_output(&mut self, repo: &str, out: &std::process::Output) {
+        if !matches!(out.status.code(), Some(0 | 4)) {
+            self.partial_scans.insert(repo.into());
+            self.gaps
+                .insert(exit_error(&format!("{repo}: sessions"), out));
+            return;
+        }
+        let exit = exit_error(&format!("{repo}: sessions"), out);
+        match serde_json::from_slice(&out.stdout) {
+            Ok(v) => {
+                if out.status.code() == Some(4) || !out.stderr.iter().all(u8::is_ascii_whitespace) {
+                    self.gaps.insert(exit);
+                }
+                self.ingest(repo, &v, !out.status.success());
+            }
+            Err(error) => {
+                self.partial_scans.insert(repo.into());
+                self.gaps
+                    .insert(format!("{repo}: invalid sessions JSON: {error}; {exit}"));
             }
         }
     }
@@ -357,116 +618,194 @@ impl Board {
         }
     }
 
-    pub(super) fn read(paths: &[(String, PathBuf)], workspace: Option<&Path>) -> Self {
+    /// Sampling stops only for a completely empty board. Stale or
+    /// unconfirmed rows still need activity reconciliation.
+    pub(super) fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    pub(super) fn extend_gaps(&mut self, gaps: impl IntoIterator<Item = String>) {
+        self.gaps.extend(gaps);
+    }
+
+    /// Mark current activity unknown without inventing a stop observation.
+    /// Returns whether the visible diagnostic or activity state changed.
+    pub(super) fn fail_process(&mut self, error: String) -> bool {
+        let changed = self.process_error.as_ref() != Some(&error)
+            || !self.activity_stale
+            || self.rows.values().any(|worker| worker.running.is_some());
+        self.process_error = Some(error);
+        self.activity_stale = true;
+        for worker in self.rows.values_mut() {
+            worker.running = None;
+        }
+        changed
+    }
+
+    pub(super) fn process_diagnostics(&self) -> impl Iterator<Item = &str> {
+        self.process_error
+            .iter()
+            .map(String::as_str)
+            .chain(self.activity_stale.then_some(PROCESS_STALE))
+    }
+
+    fn diagnostics(&self) -> impl Iterator<Item = &str> {
+        self.gaps
+            .iter()
+            .map(String::as_str)
+            .chain(self.process_diagnostics())
+    }
+
+    pub(super) fn has_diagnostics(&self) -> bool {
+        !self.gaps.is_empty() || self.process_error.is_some() || self.activity_stale
+    }
+
+    fn ingest_session_result(
+        &mut self,
+        repo: &str,
+        result: std::thread::Result<Result<std::process::Output, String>>,
+    ) {
+        match result {
+            Ok(Ok(out)) => self.ingest_sessions_output(repo, &out),
+            Ok(Err(error)) => {
+                self.partial_scans.insert(repo.to_owned());
+                self.gaps.insert(format!("{repo}: {error}"));
+            }
+            Err(_) => {
+                self.partial_scans.insert(repo.to_owned());
+                self.gaps
+                    .insert(format!("{repo}: sessions reader panicked"));
+            }
+        }
+    }
+
+    /// Read through a bounded FIFO window. Joining the oldest handle before
+    /// admitting another source bounds live readers and retained output while
+    /// preserving declaration-order ingestion and first-source-wins duplicates.
+    /// Backpressure behind a slow oldest read is intentional: admitting every
+    /// later completion would merely move unbounded use from threads to buffers.
+    fn read_sessions_with(
+        &mut self,
+        sources: &[(String, PathBuf)],
+        limit: usize,
+        read: impl Fn(&Path) -> Result<std::process::Output, String> + Sync,
+    ) {
+        let limit = limit.clamp(1, SESSION_READ_CONCURRENCY);
+        std::thread::scope(|scope| {
+            let mut pending: VecDeque<(
+                String,
+                std::thread::ScopedJoinHandle<'_, Result<std::process::Output, String>>,
+            )> = VecDeque::new();
+            for (repo, path) in sources {
+                if pending.len() == limit {
+                    let (repo, handle) = pending.pop_front().expect("a full reader window");
+                    self.ingest_session_result(&repo, handle.join());
+                }
+                let repo = String::clone(repo);
+                let path = PathBuf::clone(path);
+                let read = &read;
+                pending.push_back((repo, scope.spawn(move || read(&path))));
+            }
+            while let Some((repo, handle)) = pending.pop_front() {
+                self.ingest_session_result(&repo, handle.join());
+            }
+        });
+    }
+
+    /// Finish the slow checkout/workspace phase before collecting process
+    /// state. Overlapping those reads could report a tool that exited during
+    /// enrichment as running. The returned timestamp is captured with this
+    /// final process attempt, not later when the GUI installs the board.
+    fn complete_read_with(
+        mut board: Self,
+        enrich: impl FnOnce(&mut Self),
+        process: impl FnOnce() -> Result<std::process::Output, String>,
+    ) -> BoardRead {
+        enrich(&mut board);
+        let observe_at = if board.has_rows() {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(process));
+            let observed_at = unix_now();
+            match out {
+                Ok(Ok(out)) if out.status.success() => {
+                    board.running(&String::from_utf8_lossy(&out.stdout));
+                }
+                Ok(Ok(out)) => {
+                    board.fail_process(exit_error("Running tools", &out));
+                }
+                Ok(Err(error)) => {
+                    board.fail_process(format!("Running tools unavailable: {error}"));
+                }
+                Err(_) => {
+                    board.fail_process("Running tools reader panicked".into());
+                }
+            }
+            observed_at
+        } else {
+            unix_now()
+        };
+        BoardRead { board, observe_at }
+    }
+
+    pub(super) fn read(paths: &[(String, PathBuf)], workspace: Option<&Path>) -> BoardRead {
         let mut board = Self::default();
-        let outside = ("Workspace".to_owned(), PathBuf::from("/"));
-        for (repo, path) in std::iter::once(&outside).chain(paths) {
+        let sources: Vec<_> = std::iter::once(("Workspace".to_owned(), PathBuf::from("/")))
+            .chain(paths.iter().cloned())
+            .collect();
+        board.read_sessions_with(&sources, SESSION_READ_CONCURRENCY, |path| {
             let mut cmd = crate::local::local("toimija", path);
             cmd.args(["sessions", "--json"]);
             if path == Path::new("/") {
                 cmd.arg("--outside-repos");
             }
-            match cmd.output_bounded() {
-                Ok(out)
-                    if matches!(out.status.code(), Some(0 | 4))
-                        && let Ok(v) = serde_json::from_slice(&out.stdout) =>
+            cmd.output_bounded()
+        });
+        Self::complete_read_with(
+            board,
+            |board| {
+                if board
+                    .rows
+                    .values()
+                    .any(|w| w.checkout.is_some() || !w.roots.is_empty())
                 {
-                    board.ingest(repo, &v, !out.status.success())
-                }
-                Err(error) => {
-                    board.partial_scans.insert(repo.into());
-                    board.gaps.insert(format!("{repo}: {error}"));
-                }
-                _ => {
-                    board.partial_scans.insert(repo.into());
-                    board.gaps.insert(format!("{repo}: sessions unavailable"));
-                }
-            }
-        }
-        if board
-            .rows
-            .values()
-            .any(|w| w.checkout.is_some() || !w.roots.is_empty())
-        {
-            for (repo, path) in paths {
-                if board.scoped_tips(repo, path, false).is_none() {
-                    // We cannot know which scoped paths a missing clone would
-                    // have matched. Don't summarize the others as a full set.
-                    for worker in board.rows.values_mut() {
-                        worker.git_partial = true;
+                    for (repo, path) in paths {
+                        if board.scoped_tips(repo, path, false).is_none() {
+                            // We cannot know which scoped paths a missing clone would
+                            // have matched. Don't summarize the others as a full set.
+                            for worker in board.rows.values_mut() {
+                                worker.git_partial = true;
+                            }
+                            board
+                                .gaps
+                                .insert(format!("{repo}: checkout activity incomplete"));
+                        }
                     }
-                    board
-                        .gaps
-                        .insert(format!("{repo}: checkout activity incomplete"));
                 }
-            }
+                if let Some(root) = workspace {
+                    board.follow(root, paths);
+                }
+            },
+            ps_output,
+        )
+    }
+
+    fn apply_activity(&mut self, activity: &BTreeMap<u32, Tools>) {
+        self.process_error = None;
+        self.activity_stale = false;
+        for worker in self.rows.values_mut() {
+            worker.running = if worker.state == "Open" {
+                worker.pid.and_then(|pid| activity.get(&pid)).copied()
+            } else {
+                None
+            };
         }
-        if let Some(root) = workspace {
-            board.follow(root, paths);
-        }
-        if !board.rows.is_empty() {
-            match std::process::Command::new("/bin/ps")
-                .args(["-axo", "pid=,ppid=,comm="])
-                .output_bounded()
-            {
-                Ok(out) if out.status.success() => {
-                    board.running(&String::from_utf8_lossy(&out.stdout))
-                }
-                Err(error) => {
-                    board
-                        .gaps
-                        .insert(format!("Running tools unavailable: {error}"));
-                }
-                _ => {
-                    board.gaps.insert("Running tools unavailable".into());
-                }
-            }
-        }
-        board
     }
 
     // Sample executable names only. Walk back to the nearest launcher,
     // never credit a nested agent's tools to its parent.
     fn running(&mut self, processes: &str) {
-        let mut parents = BTreeMap::new();
-        let mut work = Vec::new();
-        for line in processes.lines() {
-            let Some((pid, tail)) = line.trim_start().split_once(char::is_whitespace) else {
-                continue;
-            };
-            let Some((parent, executable)) = tail.trim_start().split_once(char::is_whitespace)
-            else {
-                continue;
-            };
-            let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
-                continue;
-            };
-            let Some(name) = executable.trim().rsplit('/').next() else {
-                continue;
-            };
-            parents.insert(pid, (parent, name));
-            if let Some(tool) = TOOLS.iter().position(|t| t.0 == name) {
-                work.push((parent, tool));
-            }
-        }
-        for (mut parent, step) in work {
-            for _ in 0..32 {
-                let Some(&(next, name)) = parents.get(&parent) else {
-                    break;
-                };
-                if name == "toimija" {
-                    if let Some(w) = self
-                        .rows
-                        .values_mut()
-                        .find(|w| w.pid == Some(parent) && w.state == "Open")
-                    {
-                        w.running.get_or_insert_default().0[step] = true;
-                    }
-                    break;
-                }
-                parent = next;
-            }
-        }
+        let parents = process_table(processes);
+        let activity = tool_activity(&parents);
+        self.apply_activity(&activity);
     }
 
     // A folder declaration isn't authorship. Read only commits in the
@@ -583,7 +922,7 @@ impl Leon {
             .overflow_y_scroll();
         page = page.child(route::headings());
         if board.rows.is_empty() {
-            let empty = if board.gaps.is_empty() {
+            let empty = if !board.has_diagnostics() {
                 "No open Toimija sessions in the selected checkouts or outside repositories."
             } else {
                 "No sessions visible. Some sources are unavailable."
@@ -594,8 +933,8 @@ impl Leon {
         for (id, w) in board.ordered() {
             list = list.child(route::lane(w, id, data, now, cx, None));
         }
-        for gap in &board.gaps {
-            list = list.child(div().py_2().child(label(gap.clone(), RUST)));
+        for diagnostic in board.diagnostics() {
+            list = list.child(div().py_2().child(label(diagnostic.to_owned(), RUST)));
         }
         if !self.data.incomplete.is_empty() {
             list = list.child(label(
@@ -626,7 +965,7 @@ fn ago(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, Event, Path, Snapshot, Value, route};
+    use super::{Board, Event, Path, PathBuf, Snapshot, Value, route};
     use serde_json::json;
 
     fn tool(program: &str) -> super::Tools {
@@ -637,6 +976,145 @@ mod tests {
         json!({"agent":["/bin/codex","--model","example-v1","private prompt"],
             "id":id,"started_at":100,"pid":pid,"worktree":"/work","scope":["project"],
             "intent":"Fix tests","pid_check":"alive","liveness":"active"})
+    }
+
+    fn output(code: i32, stdout: &[u8], stderr: &[u8]) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        }
+    }
+
+    #[test]
+    fn session_reads_respect_the_concurrency_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sources: Vec<_> = (0..9)
+            .map(|index| {
+                (
+                    format!("repo{index}"),
+                    PathBuf::from(format!("/repo{index}")),
+                )
+            })
+            .collect();
+        let active = AtomicUsize::new(0);
+        let maximum = AtomicUsize::new(0);
+        let mut board = Board::default();
+        board.read_sessions_with(&sources, 2, |_| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            maximum.fetch_max(current, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(output(
+                0,
+                br#"{"coverage":{"status":"available"},"sessions":[]}"#,
+                b"",
+            ))
+        });
+        assert_eq!(maximum.load(Ordering::SeqCst), 2);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(board.gaps.is_empty(), "{:?}", board.gaps);
+    }
+
+    #[test]
+    fn duplicate_sessions_follow_declaration_not_completion_order() {
+        let mut first = session("shared", 10);
+        first["intent"] = Value::String("First declaration".into());
+        let mut second = session("shared", 10);
+        second["intent"] = Value::String("Later declaration".into());
+        let sources = vec![
+            ("first".to_owned(), PathBuf::from("/first")),
+            ("second".to_owned(), PathBuf::from("/second")),
+        ];
+        let mut board = Board::default();
+        board.read_sessions_with(&sources, 2, |path| {
+            let selected = if path == Path::new("/first") {
+                // Let the later source finish first; ingestion must not follow it.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                &first
+            } else {
+                &second
+            };
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "coverage": {"status": "available"},
+                "sessions": [selected.clone()]
+            }))
+            .unwrap();
+            Ok(output(0, &payload, b""))
+        });
+        assert_eq!(board.rows["shared"].task, "First declaration");
+    }
+
+    #[test]
+    fn process_snapshot_follows_checkout_reads() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &serde_json::json!({"sessions":[session("a",10)]}),
+            false,
+        );
+        let read = Board::complete_read_with(
+            board,
+            |_| events.borrow_mut().push("checkout"),
+            || {
+                events.borrow_mut().push("ps");
+                Ok(output(0, b"10 1 toimija\n11 10 codex\n", b""))
+            },
+        );
+        assert_eq!(events.into_inner(), ["checkout", "ps"]);
+        assert!(read.board.rows["a"].running.is_none());
+    }
+
+    #[test]
+    fn process_panics_become_a_diagnostic() {
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &serde_json::json!({"sessions":[session("a",10)]}),
+            false,
+        );
+        let read = Board::complete_read_with(
+            board,
+            |_| {},
+            || -> Result<std::process::Output, String> {
+                panic!("injected ps panic");
+            },
+        );
+        assert_eq!(
+            read.board.process_error.as_deref(),
+            Some("Running tools reader panicked")
+        );
+        assert!(read.board.activity_stale);
+    }
+
+    #[test]
+    fn board_installation_uses_the_process_capture_timestamp() {
+        let mut previous = Board::default();
+        previous.ingest(
+            "demo",
+            &serde_json::json!({"sessions":[session("a",10)]}),
+            false,
+        );
+        previous.running("10 1 toimija\n11 10 codex\n12 11 cargo\n");
+        previous.observe(None, 100);
+
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &serde_json::json!({"sessions":[session("a",10)]}),
+            false,
+        );
+        board.running("10 1 toimija\n11 10 codex\n12 11 cargo\n");
+        let installed = super::BoardRead {
+            board,
+            observe_at: 110,
+        }
+        .install(Some(&previous));
+        let samples = &installed.rows["a"].samples;
+        assert_eq!((samples[0].first, samples[0].last), (100, 110));
     }
 
     #[test]
@@ -704,6 +1182,14 @@ mod tests {
     }
 
     #[test]
+    fn leon_pr_status_sykli_readers_are_not_agent_activity() {
+        let sample = super::ProcessSample::parse(
+            "10 1 toimija\n11 10 codex\n12 11 cargo\n20 10 leon\n21 20 sykli\n22 20 sykli\n",
+        );
+        assert_eq!(sample.activity.get(&10), Some(&tool("cargo")));
+    }
+
+    #[test]
     fn nested_and_unknown_workers_do_not_advance_the_parent() {
         let mut board = Board::default();
         let mut stale = session("stale", 30);
@@ -729,6 +1215,7 @@ mod tests {
         assert_eq!(
             next.rows["b"].samples,
             [super::Sample {
+                id: 0,
                 first: 150,
                 last: 150,
                 tools: tool("cargo")
@@ -781,6 +1268,7 @@ mod tests {
         assert_eq!(
             same.rows["a"].samples,
             [super::Sample {
+                id: 0,
                 first: 115,
                 last: 120,
                 tools: tool("rustc")
@@ -926,5 +1414,328 @@ mod tests {
             );
             assert!(refused.partial_scans.contains("demo"), "{schema}");
         }
+    }
+
+    #[test]
+    fn command_failures_keep_the_primary_error() {
+        let failed = output(7, b"", b"permission denied\n");
+        let mut board = Board::default();
+        board.ingest_sessions_output("demo", &failed);
+        assert!(board.partial_scans.contains("demo"));
+        let gap = board.gaps.iter().next().unwrap();
+        assert!(gap.contains("demo: sessions exited"), "{gap}");
+        assert!(gap.contains('7'), "{gap}");
+        assert!(gap.contains("permission denied"), "{gap}");
+        assert!(super::exit_error("Running tools", &failed).contains("permission denied"));
+
+        let mut malformed = Board::default();
+        malformed.ingest_sessions_output("demo", &output(0, b"{not json", b""));
+        assert!(malformed.partial_scans.contains("demo"));
+        assert!(
+            malformed
+                .gaps
+                .iter()
+                .next()
+                .unwrap()
+                .contains("demo: invalid sessions JSON:")
+        );
+    }
+
+    #[test]
+    fn accepted_session_output_preserves_exact_exit_and_stderr_diagnostics() {
+        use std::collections::BTreeSet;
+
+        let valid = serde_json::to_vec(&json!({
+            "coverage":{"status":"available"},
+            "sessions":[session("a",10)]
+        }))
+        .unwrap();
+        let mut success = Board::default();
+        success.ingest_sessions_output("demo", &output(0, &valid, b"collector warning\n"));
+        assert_eq!(success.rows.len(), 1);
+        assert!(!success.partial_scans.contains("demo"));
+        assert_eq!(
+            success.gaps,
+            BTreeSet::from(["demo: sessions exited exit status: 0: collector warning".to_owned()])
+        );
+
+        let mut partial = Board::default();
+        partial.ingest_sessions_output("demo", &output(4, &valid, b"collector warning\n"));
+        assert_eq!(partial.rows.len(), 1);
+        assert!(partial.partial_scans.contains("demo"));
+        assert_eq!(
+            partial.gaps,
+            BTreeSet::from([
+                "demo: partial session list".to_owned(),
+                "demo: sessions exited exit status: 4: collector warning".to_owned(),
+            ])
+        );
+
+        let mut malformed = Board::default();
+        malformed.ingest_sessions_output("demo", &output(4, b"", b"bad json warning\n"));
+        assert!(malformed.rows.is_empty());
+        assert!(malformed.partial_scans.contains("demo"));
+        assert_eq!(
+            malformed.gaps,
+            BTreeSet::from([concat!(
+                "demo: invalid sessions JSON: EOF while parsing a value at line 1 column 0; ",
+                "demo: sessions exited exit status: 4: bad json warning"
+            )
+            .to_owned()])
+        );
+    }
+
+    #[test]
+    fn unchanged_process_observations_advance_last_seen_until_stop() {
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &json!({"coverage":{"status":"available"},"sessions":[session("a",10)]}),
+            false,
+        );
+        let busy = super::ProcessSample::parse("10 1 toimija\n11 10 codex\n12 11 cargo\n");
+        super::observe_process_sample(&mut board, None, &busy, 100);
+        for now in 101..=103 {
+            let previous = board.clone();
+            super::observe_process_sample(&mut board, Some(&previous), &busy, now);
+        }
+        let worker = &board.rows["a"];
+        assert_eq!(worker.samples.len(), 1);
+        assert_eq!(
+            (worker.samples[0].first, worker.samples[0].last),
+            (100, 103)
+        );
+
+        let previous = board.clone();
+        super::observe_process_sample(&mut board, Some(&previous), &busy, 99);
+        assert_eq!(board.rows["a"].samples[0].last, 103);
+
+        let stopped = super::ProcessSample::parse("10 1 toimija\n11 10 codex\n");
+        let previous = board.clone();
+        super::observe_process_sample(&mut board, Some(&previous), &stopped, 104);
+        let worker = &board.rows["a"];
+        assert!(worker.running.is_none());
+        assert_eq!(worker.samples.len(), 1);
+        assert_eq!(
+            (worker.samples[0].first, worker.samples[0].last),
+            (100, 103)
+        );
+    }
+
+    #[test]
+    fn process_failure_recovers_a_nonempty_board_without_stale_diagnostics() {
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &json!({"coverage":{"status":"available"},"sessions":[session("a",10)]}),
+            false,
+        );
+        let busy = super::ProcessSample::parse("10 1 toimija\n11 10 codex\n12 11 cargo\n");
+        assert!(!super::observe_process_sample(&mut board, None, &busy, 100));
+        assert_eq!(board.rows["a"].running, Some(tool("cargo")));
+
+        let error = "Running tools unavailable: ps failed".to_owned();
+        assert!(board.fail_process(error.clone()));
+        assert!(board.activity_stale);
+        assert_eq!(board.process_error.as_deref(), Some(error.as_str()));
+        assert!(board.gaps.is_empty());
+        assert!(board.has_diagnostics());
+        assert_eq!(
+            board.diagnostics().collect::<Vec<_>>(),
+            [
+                error.as_str(),
+                "Current tool activity unknown; previous samples are stale."
+            ]
+        );
+        assert!(board.rows["a"].running.is_none());
+        let data = Snapshot::default();
+        assert!(matches!(
+            route::steps(&board.rows["a"], "a", &data).last().copied(),
+            Some(route::Step::Tool(_, false))
+        ));
+        assert!(!board.fail_process(error));
+
+        let previous = board.clone();
+        assert!(super::observe_process_sample(
+            &mut board,
+            Some(&previous),
+            &busy,
+            101
+        ));
+        assert!(!board.activity_stale);
+        assert!(board.process_error.is_none());
+        assert!(!board.has_diagnostics());
+        assert!(board.diagnostics().next().is_none());
+        assert_eq!(board.rows["a"].running, Some(tool("cargo")));
+        assert!(matches!(
+            route::steps(&board.rows["a"], "a", &data).last().copied(),
+            Some(route::Step::Tool(_, true))
+        ));
+    }
+
+    #[test]
+    fn backward_clock_clamps_new_samples_across_activity_and_task_transitions() {
+        let scan = |previous: Option<&Board>,
+                    task: &str,
+                    started: i64,
+                    running: Option<super::Tools>,
+                    at: i64| {
+            let mut board = Board::default();
+            let mut raw = session("a", 10);
+            raw["intent"] = json!(task);
+            raw["started_at"] = json!(started);
+            board.ingest(
+                "demo",
+                &json!({"coverage":{"status":"available"},"sessions":[raw]}),
+                false,
+            );
+            board.rows.get_mut("a").unwrap().running = running;
+            board.observe(previous, at);
+            board
+        };
+
+        let start = scan(None, "Fix tests", 100, Some(tool("cargo")), 100);
+        let extended = scan(Some(&start), "Fix tests", 100, Some(tool("cargo")), 105);
+        let stopped = scan(Some(&extended), "Fix tests", 100, None, 104);
+        assert_eq!(stopped.rows["a"].samples[0].last, 105);
+        let restarted = scan(Some(&stopped), "Fix tests", 100, Some(tool("cargo")), 103);
+        assert_eq!(restarted.rows["a"].samples.len(), 2);
+        assert_eq!(
+            (
+                restarted.rows["a"].samples[1].first,
+                restarted.rows["a"].samples[1].last
+            ),
+            (105, 105)
+        );
+        let changed = scan(Some(&restarted), "Fix tests", 100, Some(tool("rustc")), 102);
+        assert_eq!(changed.rows["a"].samples.len(), 3);
+        assert_eq!(changed.rows["a"].samples[2].last, 105);
+
+        // Clearing visible samples for a new task must not forget the clock floor.
+        let new_task = scan(Some(&changed), "Write docs", 100, None, 101);
+        assert!(new_task.rows["a"].samples.is_empty());
+        assert_eq!(new_task.rows["a"].sample_floor, 105);
+        let task_restart = scan(Some(&new_task), "Write docs", 100, Some(tool("cargo")), 99);
+        assert_eq!(
+            (
+                task_restart.rows["a"].samples[0].first,
+                task_restart.rows["a"].samples[0].last
+            ),
+            (105, 105)
+        );
+        let session_restart = scan(
+            Some(&task_restart),
+            "Write docs",
+            101,
+            Some(tool("rustc")),
+            98,
+        );
+        assert_eq!(
+            (
+                session_restart.rows["a"].samples[0].first,
+                session_restart.rows["a"].samples[0].last
+            ),
+            (105, 105)
+        );
+
+        for board in [&restarted, &changed, &task_restart, &session_restart] {
+            let samples = &board.rows["a"].samples;
+            assert!(samples.iter().all(|sample| sample.first <= sample.last));
+            assert!(samples.windows(2).all(|pair| pair[0].last <= pair[1].first));
+        }
+    }
+
+    #[test]
+    fn stopped_observations_advance_the_floor_before_a_backward_restart() {
+        let mut board = Board::default();
+        board.ingest(
+            "demo",
+            &json!({"coverage":{"status":"available"},"sessions":[session("a",10)]}),
+            false,
+        );
+        board.rows.get_mut("a").unwrap().running = Some(tool("cargo"));
+        board.observe(None, 100);
+        let first = board.rows["a"].samples[0];
+
+        let previous = board.clone();
+        board.rows.get_mut("a").unwrap().running = None;
+        board.observe(Some(&previous), 110);
+        assert_eq!(board.rows["a"].sample_floor, 110);
+        assert_eq!(board.rows["a"].samples.len(), 1);
+        assert_eq!(board.rows["a"].samples[0].last, 100);
+
+        let previous = board.clone();
+        let mut restarted = Board::default();
+        restarted.ingest(
+            "demo",
+            &json!({"coverage":{"status":"available"},"sessions":[session("a",10)]}),
+            false,
+        );
+        restarted.rows.get_mut("a").unwrap().running = Some(tool("cargo"));
+        restarted.observe(Some(&previous), 105);
+        let samples = &restarted.rows["a"].samples;
+        assert_eq!(restarted.rows["a"].sample_floor, 110);
+        assert_eq!(samples.len(), 2);
+        assert_eq!((samples[1].first, samples[1].last), (110, 110));
+        assert_ne!(samples[0].id, samples[1].id);
+        assert_eq!(samples[0].id, first.id);
+    }
+
+    #[test]
+    fn process_sample_parse_bounds_work_on_many_launchers() {
+        const LAUNCHERS: u32 = 2_000;
+        let mut input = String::new();
+        for n in 0..LAUNCHERS {
+            let launcher = 1_000 + n * 2;
+            input.push_str(&format!(
+                "{launcher} 1 toimija\n{} {launcher} codex\n",
+                launcher + 1
+            ));
+        }
+        for n in 0..LAUNCHERS {
+            input.push_str(&format!("{} 1 unrelated\n", 10_000 + n));
+        }
+
+        let rows = (LAUNCHERS * 3) as usize;
+        let mut operations = 0;
+        let sample = super::ProcessSample::parse_counted(&input, &mut operations);
+        assert_eq!(sample.sessions.len(), (LAUNCHERS * 2) as usize);
+        assert!(
+            operations >= rows,
+            "operation counter did not cover the input"
+        );
+        // The former launcher × whole-table scan needs LAUNCHERS * rows visits.
+        // This deterministic bound fails that quadratic shape without timing it.
+        assert!(
+            operations <= rows * 6,
+            "{operations} operations for {rows} rows exceeds the linear bound"
+        );
+    }
+
+    #[test]
+    fn process_sample_ignores_unrelated_changes_and_tracks_tool_ancestry() {
+        let baseline = "10 1 toimija\n11 10 codex\n12 11 zsh\n99 1 unrelated\n";
+        let sample = super::ProcessSample::parse(baseline);
+        let unrelated = super::ProcessSample::parse(&format!("{baseline}100 1 other\n"));
+        assert_eq!(sample, unrelated);
+
+        let busy = super::ProcessSample::parse(&format!("{baseline}13 12 cargo\n14 13 rustc\n"));
+        assert_ne!(sample, busy);
+        assert!(sample.sessions_match(&busy));
+        assert!(!sample.activity_match(&busy));
+        assert_eq!(busy.activity.len(), 1);
+        for program in ["cargo", "rustc"] {
+            let step = super::TOOLS
+                .iter()
+                .position(|tool| tool.0 == program)
+                .unwrap();
+            assert!(busy.activity[&10].0[step]);
+        }
+        assert!(!busy.sessions.iter().any(|(pid, _, _)| *pid == 12));
+        assert!(!busy.activity.contains_key(&99));
+
+        let exited = super::ProcessSample::parse("11 1 codex\n12 11 zsh\n99 1 unrelated\n");
+        assert!(!sample.sessions_match(&exited));
+        assert!(sample.activity_match(&exited));
     }
 }
