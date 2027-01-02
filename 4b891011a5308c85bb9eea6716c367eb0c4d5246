@@ -1,0 +1,61 @@
+{
+  "addressed_reviewer": false,
+  "at": 1798850393,
+  "authors": [],
+  "base": "62605db17479f62e23735eb2f849c979b4294f0b",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "packaging/install-desktop.sh:25 The wrapper now executes `LEON_BIN` directly, so the existing Linux installer tests that supply dummy executables never run the installer and fail their assertions."
+    },
+    {
+      "level": "blocking",
+      "text": "packaging/install-desktop.sh:7 Earlier finding 0 remains unpinned because the new Rust tests call `install_into` directly and would still pass if the shell installer were restored."
+    },
+    {
+      "level": "blocking",
+      "text": "src/install.rs:74 A symlinked `share` or `share/leon` directory makes the canonical executable and lexical launcher paths compare unequal, allowing replacement to delete the executable and leave a self-referential link."
+    },
+    {
+      "level": "blocking",
+      "text": "src/install.rs:115 Unconditionally removing the temporary path deletes a competing file that the previous installer explicitly preserved."
+    },
+    {
+      "level": "look",
+      "text": "src/install.rs:186 The resolved executable path is never checked for control characters, violating the documented guarantee for final symlink targets."
+    },
+    {
+      "level": "look",
+      "text": "src/install.rs:37 A missing `--prefix` or `--bin` value silently selects the default and proceeds with installation instead of returning a usage error."
+    },
+    {
+      "level": "look",
+      "text": "README.md:108 The README still requires `ln` and `mv` with `-T` support even though Rust now performs both operations directly."
+    }
+  ],
+  "follows": "65113bb41f9629442b0364745ecc135fbb83c5d1",
+  "head": "77e15857b1b6cffd8407f8f0f8e35d36a701a3d5",
+  "independent": "unknown",
+  "level": "blocking",
+  "overruled": null,
+  "pins": [
+    {
+      "finding": 1,
+      "head": "65113bb41f9629442b0364745ecc135fbb83c5d1",
+      "test": "install::tests::refuses_when_the_executable_is_the_launcher_path_and_keeps_it"
+    }
+  ],
+  "prompt": "sykli-review-prompt.v4",
+  "reviewer": "codex",
+  "reviewer_program": {
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    },
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
+  },
+  "schema": "sykli-review.v1",
+  "tree": "4b891011a5308c85bb9eea6716c367eb0c4d5246",
+  "verdict_like_lines": 0
+}
