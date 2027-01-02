@@ -105,8 +105,8 @@ installation prefix itself must not contain control characters or `%`: current
 GLib cannot parse the latter in an `Exec` path, so the installer refuses it
 rather than writing an entry that cannot launch. The complete executable path,
 including its final symlink target, is checked for control characters too.
-Launcher replacement requires `ln` and `mv` with no-target-directory (`-T`)
-support; other implementations are refused before any installation writes.
+`leon install` writes the launcher link and its temporary replacement itself,
+atomically by rename.
 
 A desktop launch also needs at least one checkout. Create
 `~/.config/leon/checkouts.json` (or `$XDG_CONFIG_HOME/leon/checkouts.json`

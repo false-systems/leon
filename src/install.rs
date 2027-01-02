@@ -28,14 +28,27 @@ const ICONS: &[(u16, &[u8])] = &[
     (512, include_bytes!("../packaging/icons/leon-512.png")),
 ];
 
+/// A usage error, with the message a person needs.
+fn usage(option: &str) -> Result<i32> {
+    eprintln!("leon: {option} requires a value");
+    eprintln!("usage: leon install [--prefix PATH] [--bin PATH] (PREFIX and LEON_BIN also apply)");
+    Ok(2)
+}
+
 pub(crate) fn install(args: &[OsString]) -> Result<i32> {
     let mut prefix = std::env::var_os("PREFIX");
     let mut bin = std::env::var_os("LEON_BIN");
     let mut arguments = args.iter();
     while let Some(arg) = arguments.next() {
         match arg.to_str() {
-            Some("--prefix") => prefix = arguments.next().cloned(),
-            Some("--bin") => bin = arguments.next().cloned(),
+            Some("--prefix") => match arguments.next() {
+                Some(value) => prefix = Some(value.clone()),
+                None => return usage("--prefix"),
+            },
+            Some("--bin") => match arguments.next() {
+                Some(value) => bin = Some(value.clone()),
+                None => return usage("--bin"),
+            },
             _ => {
                 eprintln!(
                     "usage: leon install [--prefix PATH] [--bin PATH] (PREFIX and LEON_BIN also apply)"
@@ -68,16 +81,24 @@ fn install_into(prefix: &Path, bin: Option<&OsStr>) -> Result<()> {
     if std::fs::symlink_metadata(&launcher).is_ok_and(|meta| meta.is_dir()) {
         return Err("Leon launcher path is an existing directory; refusing to replace it".into());
     }
+    std::fs::create_dir_all(prefix.join("share/applications"))?;
+    std::fs::create_dir_all(prefix.join("share/leon"))?;
     // The one case the shell got wrong: replacing the launcher when the
     // executable already lives there deletes the executable and leaves a link
-    // pointing at itself.
+    // pointing at itself. The launcher's parent is resolved through any
+    // symlinked `share` or `share/leon`, so the same path cannot hide behind
+    // a different name.
+    let launcher = std::fs::canonicalize(
+        launcher
+            .parent()
+            .ok_or("Leon launcher has no parent directory")?,
+    )?
+    .join("leon");
     if executable == launcher {
         return Err(
             "The Leon executable is the launcher path itself: replacing it would delete the executable. Point --bin at the real binary or choose another prefix".into(),
         );
     }
-    std::fs::create_dir_all(prefix.join("share/applications"))?;
-    std::fs::create_dir_all(prefix.join("share/leon"))?;
     replace_launcher(&launcher, &executable)?;
     write_desktop_entry(&prefix, &launcher)?;
     for (size, bytes) in ICONS {
@@ -107,17 +128,32 @@ fn install_into(prefix: &Path, bin: Option<&OsStr>) -> Result<()> {
 
 /// Replace `launcher` with a link to `executable`, renaming a same-directory
 /// temporary link so a failure leaves the old link untouched.
+/// Replace `launcher` with a link to `executable`, renaming a same-directory
+/// temporary link so a failure leaves the old link untouched. A temporary name
+/// somebody else already holds is stepped around, never deleted: the first
+/// free `leon.tmp.PID.N` wins.
 fn replace_launcher(launcher: &Path, executable: &Path) -> Result<()> {
-    let temporary = launcher
+    let parent = launcher
         .parent()
-        .ok_or("Leon launcher has no parent directory")?
-        .join(format!("leon.tmp.{}", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    std::os::unix::fs::symlink(executable, &temporary).map_err(|error| {
-        format!(
-            "Leon temporary launcher creation failed; the existing path was left untouched: {error}"
-        )
-    })?;
+        .ok_or("Leon launcher has no parent directory")?;
+    let mut temporary = None;
+    for attempt in 0..100 {
+        let candidate = parent.join(format!("leon.tmp.{}.{attempt}", std::process::id()));
+        match std::os::unix::fs::symlink(executable, &candidate) {
+            Ok(()) => {
+                temporary = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Leon temporary launcher creation failed; the existing path was left untouched: {error}"
+                )
+                .into())
+            }
+        }
+    }
+    let temporary = temporary.ok_or("Leon temporary launcher names are all taken")?;
     if let Err(error) = std::fs::rename(&temporary, launcher) {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!(
@@ -185,6 +221,8 @@ fn executable(bin: Option<&OsStr>) -> Result<PathBuf> {
     validate_control_characters(raw.as_os_str(), "Leon executable path")?;
     let resolved = std::fs::canonicalize(&raw)
         .map_err(|_| "Could not resolve the complete Leon executable path")?;
+    // The final symlink target can carry what the given path did not.
+    validate_control_characters(resolved.as_os_str(), "Leon executable path")?;
     let meta = std::fs::symlink_metadata(&resolved)
         .map_err(|_| "Leon executable is not a regular executable file after path resolution")?;
     if !meta.is_file() {
@@ -418,5 +456,95 @@ mod tests {
         assert!(entry.contains("TryExec=/opt/leon/share/leon/leon"));
         assert!(entry.contains("Icon=/opt/leon/share/icons/hicolor/256x256/apps/leon.png"));
         assert!(entry.contains("Name=trans LEON express"));
+    } // A symlinked share or share/leon directory cannot hide the executable
+    // behind a different launcher name: the comparison follows the real
+    // parent, so the executable at the real launcher path is still refused
+    // and left untouched (review round 2).
+    #[test]
+    fn refuses_when_the_executable_sits_behind_a_symlinked_launcher_directory() {
+        let root = scratch("symlinked");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let prefix = root.join("prefix");
+        std::fs::create_dir_all(prefix.join("share")).unwrap();
+        std::os::unix::fs::symlink(&real, prefix.join("share/leon")).unwrap();
+        let executable = real.join("leon");
+        executable_file(&executable);
+        let before = std::fs::read(&executable).unwrap();
+        let error = install_into(&prefix, Some(executable.as_os_str()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("launcher path itself"), "{error}");
+        assert!(std::fs::symlink_metadata(&executable).unwrap().is_file());
+        assert_eq!(std::fs::read(&executable).unwrap(), before);
+    }
+
+    // A temporary name somebody else already holds is stepped around, never
+    // deleted: the first free leon.tmp.PID.N wins and the competitor survives
+    // (review round 2).
+    #[test]
+    fn steps_around_a_taken_temporary_name_without_deleting_it() {
+        let root = scratch("temp");
+        let prefix = root.join("prefix");
+        std::fs::create_dir_all(prefix.join("share/leon")).unwrap();
+        let bin = root.join("bin");
+        executable_file(&bin);
+        let competing = prefix
+            .join("share/leon")
+            .join(format!("leon.tmp.{}.0", std::process::id()));
+        std::fs::write(&competing, b"not ours").unwrap();
+        install_into(&prefix, Some(bin.as_os_str())).unwrap();
+        assert_eq!(std::fs::read(&competing).unwrap(), b"not ours");
+        assert_eq!(
+            std::fs::read_link(prefix.join("share/leon/leon")).unwrap(),
+            std::fs::canonicalize(&bin).unwrap()
+        );
+    }
+
+    // The shell entry stays a thin wrapper: it execs `leon install` and writes
+    // nothing itself, so the shell logic that could delete the executable
+    // cannot quietly come back (review round 2, earlier finding unpinned).
+    #[test]
+    fn the_desktop_script_is_a_thin_wrapper_that_execs_leon_install() {
+        let root = scratch("wrapper");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let marker = root.join("called");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\nexit 0\n",
+            marker.display()
+        );
+        std::fs::write(bin_dir.join("leon"), script).unwrap();
+        std::fs::set_permissions(bin_dir.join("leon"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let prefix = root.join("prefix");
+        let output = std::process::Command::new("sh")
+            .arg("packaging/install-desktop.sh")
+            .env_remove("LEON_BIN")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("HOME", &home)
+            .env("PREFIX", &prefix)
+            .output()
+            .expect("the wrapper script runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("install --prefix {}", prefix.display())
+        );
+        // The wrapper itself installed nothing: only the exec'd binary could.
+        assert!(!prefix.join("share").exists());
     }
 }
