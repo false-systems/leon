@@ -1,0 +1,55 @@
+{
+  "addressed_reviewer": false,
+  "at": 1798850645,
+  "authors": [],
+  "base": "62605db17479f62e23735eb2f849c979b4294f0b",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/tests.rs:658 Earlier finding 77e15857 #0 remains unresolved because the Linux tests still pass dummy executables through `LEON_BIN`, bypassing the installer and failing their assertions."
+    },
+    {
+      "level": "blocking",
+      "text": "src/install.rs:494 Earlier finding 77e15857 #3 remains unpinned because the test creates `leon.tmp.PID.0` while the previous implementation deleted `leon.tmp.PID`, so the test would pass without the fix."
+    },
+    {
+      "level": "look",
+      "text": "src/install.rs:103 The canonical launcher path now goes into the desktop entry without validation, so a symlinked launcher directory containing `%` or control characters can produce an unusable entry despite a valid prefix."
+    }
+  ],
+  "follows": "77e15857b1b6cffd8407f8f0f8e35d36a701a3d5",
+  "head": "77f94110165cb60e28d8338fda0fc7e92388c8ba",
+  "independent": "unknown",
+  "level": "blocking",
+  "overruled": null,
+  "pins": [
+    {
+      "finding": 0,
+      "head": "65113bb41f9629442b0364745ecc135fbb83c5d1",
+      "test": "install::tests::the_desktop_script_is_a_thin_wrapper_that_execs_leon_install"
+    },
+    {
+      "finding": 1,
+      "head": "77e15857b1b6cffd8407f8f0f8e35d36a701a3d5",
+      "test": "install::tests::the_desktop_script_is_a_thin_wrapper_that_execs_leon_install"
+    },
+    {
+      "finding": 2,
+      "head": "77e15857b1b6cffd8407f8f0f8e35d36a701a3d5",
+      "test": "install::tests::refuses_when_the_executable_sits_behind_a_symlinked_launcher_directory"
+    }
+  ],
+  "prompt": "sykli-review-prompt.v4",
+  "reviewer": "codex",
+  "reviewer_program": {
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    },
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
+  },
+  "schema": "sykli-review.v1",
+  "tree": "170f2b8897735e44f7f932b9ad9fd194ec836de1",
+  "verdict_like_lines": 0
+}
