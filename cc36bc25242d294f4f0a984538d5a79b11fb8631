@@ -1,0 +1,56 @@
+{
+  "addressed_reviewer": false,
+  "at": 1798850994,
+  "authors": [],
+  "base": "62605db17479f62e23735eb2f849c979b4294f0b",
+  "findings": [
+    {
+      "level": "look",
+      "text": "tests/desktop_installer.rs:445 The integration test reserves names using the test process’s PID, so the installer subprocess never encounters those collisions, although the in-process unit test correctly covers them."
+    },
+    {
+      "level": "look",
+      "text": "tests/desktop_installer.rs:321 Making the directory read-only fails before temporary link creation, leaving rename failure and cleanup untested, and the expected permission failure is unreliable when running as root."
+    }
+  ],
+  "follows": "77f94110165cb60e28d8338fda0fc7e92388c8ba",
+  "head": "7c78ed4f1b8008b77f54a4a59a5d811fc5e050c6",
+  "independent": "unknown",
+  "level": "look",
+  "overruled": null,
+  "pins": [
+    {
+      "finding": 0,
+      "head": "77e15857b1b6cffd8407f8f0f8e35d36a701a3d5",
+      "test": "desktop_installer_preserves_the_matching_app_id_and_icons"
+    },
+    {
+      "finding": 3,
+      "head": "77e15857b1b6cffd8407f8f0f8e35d36a701a3d5",
+      "test": "install::tests::steps_around_a_taken_temporary_name_without_deleting_it"
+    },
+    {
+      "finding": 0,
+      "head": "77f94110165cb60e28d8338fda0fc7e92388c8ba",
+      "test": "desktop_installer_preserves_the_matching_app_id_and_icons"
+    },
+    {
+      "finding": 1,
+      "head": "77f94110165cb60e28d8338fda0fc7e92388c8ba",
+      "test": "install::tests::steps_around_a_taken_temporary_name_without_deleting_it"
+    }
+  ],
+  "prompt": "sykli-review-prompt.v4",
+  "reviewer": "codex",
+  "reviewer_program": {
+    "interpreter": {
+      "path": "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "sha256": "d43ee9b814f9cfa96b87fb42325cedeecd7f16d4e3883f823dcf3f4073241cc9"
+    },
+    "path": "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    "sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
+  },
+  "schema": "sykli-review.v1",
+  "tree": "cc36bc25242d294f4f0a984538d5a79b11fb8631",
+  "verdict_like_lines": 0
+}
