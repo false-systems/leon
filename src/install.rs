@@ -94,6 +94,9 @@ fn install_into(prefix: &Path, bin: Option<&OsStr>) -> Result<()> {
             .ok_or("Leon launcher has no parent directory")?,
     )?
     .join("leon");
+    // The entry's Exec path is the launcher, resolved through any symlinked
+    // directory: it carries the same limits as the prefix.
+    validate_prefix(&launcher)?;
     if executable == launcher {
         return Err(
             "The Leon executable is the launcher path itself: replacing it would delete the executable. Point --bin at the real binary or choose another prefix".into(),
@@ -219,8 +222,17 @@ fn executable(bin: Option<&OsStr>) -> Result<PathBuf> {
         _ => std::env::current_exe()?,
     };
     validate_control_characters(raw.as_os_str(), "Leon executable path")?;
-    let resolved = std::fs::canonicalize(&raw)
-        .map_err(|_| "Could not resolve the complete Leon executable path")?;
+    let resolved = std::fs::canonicalize(&raw).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Box::<dyn std::error::Error>::from(
+                "Leon executable not found; install Leon first or set LEON_BIN to its path",
+            )
+        } else {
+            Box::<dyn std::error::Error>::from(
+                "Could not resolve the complete Leon executable path",
+            )
+        }
+    })?;
     // The final symlink target can carry what the given path did not.
     validate_control_characters(resolved.as_os_str(), "Leon executable path")?;
     let meta = std::fs::symlink_metadata(&resolved)
@@ -489,12 +501,16 @@ mod tests {
         std::fs::create_dir_all(prefix.join("share/leon")).unwrap();
         let bin = root.join("bin");
         executable_file(&bin);
-        let competing = prefix
-            .join("share/leon")
-            .join(format!("leon.tmp.{}.0", std::process::id()));
-        std::fs::write(&competing, b"not ours").unwrap();
+        let share = prefix.join("share/leon");
+        // The earlier shell deleted leon.tmp.PID; the ported suite also holds
+        // the first suffixed name, so both shapes are pinned.
+        let unsuffixed = share.join(format!("leon.tmp.{}", std::process::id()));
+        std::fs::write(&unsuffixed, b"not ours").unwrap();
+        let competing = share.join(format!("leon.tmp.{}.0", std::process::id()));
+        std::fs::write(&competing, b"not ours either").unwrap();
         install_into(&prefix, Some(bin.as_os_str())).unwrap();
-        assert_eq!(std::fs::read(&competing).unwrap(), b"not ours");
+        assert_eq!(std::fs::read(&unsuffixed).unwrap(), b"not ours");
+        assert_eq!(std::fs::read(&competing).unwrap(), b"not ours either");
         assert_eq!(
             std::fs::read_link(prefix.join("share/leon/leon")).unwrap(),
             std::fs::canonicalize(&bin).unwrap()
