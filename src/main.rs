@@ -4,6 +4,7 @@ mod commit_status;
 mod context;
 mod event;
 mod fonts;
+mod install;
 mod linux;
 mod local;
 mod pr_status;
@@ -17,14 +18,18 @@ use std::path::PathBuf;
 use store::{Result, Snapshot, Sources};
 
 fn run() -> Result<i32> {
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "install") {
+        return install::install(&arguments[1..]);
+    }
     let mut paths = Vec::new();
     let mut check = false;
-    for arg in std::env::args_os().skip(1) {
+    for arg in arguments {
         if arg == "--check" {
             check = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: leon [--check] [CHECKOUT ...]\nInspect retained local events. --check prints counts without opening a window.\nExit codes: 0 read, 1 failed, 2 usage, 4 partial."
+                "Usage: leon [--check] [CHECKOUT ...]\nInspect retained local events. --check prints counts without opening a window.\nExit codes: 0 read, 1 failed, 2 usage, 4 partial.\nOr: leon install [--prefix PATH] [--bin PATH] installs the desktop entry, icons and launcher."
             );
             return Ok(0);
         } else if arg.to_string_lossy().starts_with('-') {

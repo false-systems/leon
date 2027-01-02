@@ -47,6 +47,7 @@
         "src/linux.rs",
         "src/local.rs",
         "src/main.rs",
+        "src/install.rs",
         "src/pr_status.rs",
         "src/raw.rs",
         "src/refresh.rs",
@@ -81,7 +82,9 @@
     {
       "name": "clippy",
       "run": "cargo clippy --locked --target-dir target --all-targets -- -D warnings",
-      "inherit": ["LIBRARY_PATH"],
+      "inherit": [
+        "LIBRARY_PATH"
+      ],
       "after": [
         "fmt"
       ],
@@ -135,6 +138,7 @@
         "src/linux.rs",
         "src/local.rs",
         "src/main.rs",
+        "src/install.rs",
         "src/pr_status.rs",
         "src/raw.rs",
         "src/refresh.rs",
@@ -169,7 +173,9 @@
     {
       "name": "report",
       "run": "cargo test --manifest-path linux/Cargo.toml --locked --target-dir target/report-test",
-      "after": ["fmt"],
+      "after": [
+        "fmt"
+      ],
       "inputs": [
         ".gitattributes",
         ".gitignore",
@@ -213,6 +219,7 @@
         "src/linux.rs",
         "src/local.rs",
         "src/main.rs",
+        "src/install.rs",
         "src/pr_status.rs",
         "src/raw.rs",
         "src/refresh.rs",
@@ -247,7 +254,9 @@
     {
       "name": "test",
       "run": "CARGO_TARGET_DIR=target/vendor sh scripts/vendor-sdlc-contract.sh --check && CARGO_TARGET_DIR=target/vendor sh scripts/vendor-false-protocol.sh --check && CARGO_TARGET_DIR=target/vendor cargo test --locked --manifest-path scripts/sdlc-vendor/Cargo.toml && CARGO_TARGET_DIR=target/vendor cargo test --locked --manifest-path scripts/false-protocol-vendor/Cargo.toml && cargo test --locked --target-dir target",
-      "inherit": ["LIBRARY_PATH"],
+      "inherit": [
+        "LIBRARY_PATH"
+      ],
       "after": [
         "fmt"
       ],
@@ -303,6 +312,7 @@
         "src/linux.rs",
         "src/local.rs",
         "src/main.rs",
+        "src/install.rs",
         "src/pr_status.rs",
         "src/raw.rs",
         "src/refresh.rs",
@@ -337,7 +347,9 @@
     {
       "name": "build",
       "run": "cargo build --locked --target-dir target",
-      "inherit": ["LIBRARY_PATH"],
+      "inherit": [
+        "LIBRARY_PATH"
+      ],
       "after": [
         "fmt"
       ],
@@ -391,6 +403,7 @@
         "src/linux.rs",
         "src/local.rs",
         "src/main.rs",
+        "src/install.rs",
         "src/pr_status.rs",
         "src/raw.rs",
         "src/refresh.rs",

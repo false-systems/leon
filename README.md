@@ -86,11 +86,11 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config sqlite-devel \
 On Ubuntu, also install `mesa-vulkan-drivers` for Mesa graphics. From the Leon
 checkout, `cargo install --locked --path .` installs the native `leon` command.
 
-To add the application-menu entry and desktop/dock icon on Linux, run:
-
-```sh
-./packaging/install-desktop.sh
-```
+To add the application-menu entry and desktop/dock icon on Linux, run
+`./packaging/install-desktop.sh` or `leon install`: the logic lives in the
+`leon install` subcommand, and the script is a thin wrapper that finds the
+executable (from `LEON_BIN`, `PATH`, `~/.cargo/bin/leon` or
+`~/.local/bin/leon`; `leon install` alone uses the running executable).
 
 The installer uses no sudo and writes Leon's desktop entry, hicolor icons and
 a `share/leon/leon` launcher symlink under `~/.local/share` (or `$PREFIX/share`
